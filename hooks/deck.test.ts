@@ -1767,3 +1767,35 @@ test('board judge: a plan the answer did not follow is dropped, and the work the
   expect(all).toContain('TODO 1')
   expect(all).toContain('Run LobbyRewardsShownTests')
 })
+
+test('planner: it is told the agent\'s tools and the unfinished cards, may not rule a tool out, and must cover every ask', async ($, on) => {
+  const p = L.plannerPrompt('ask about the suit slot UI in satta pe satta', [], [], [], 1, '', {
+    open: ['Move call announcement off turn text', 'Ask ChatGPT for a Teen Patti redesign'],
+    tools: ['claude-in-chrome', 'unity'],
+  })
+  expect(p).toContain('Tools the agent has (MCP servers): claude-in-chrome, unity')
+  expect(p).toContain('Open cards (unfinished steps of earlier requests):\n- Move call announcement off turn text\n- Ask ChatGPT for a Teen Patti redesign')
+  expect(L.plannerPrompt('rename the label', [])).not.toContain('Open cards')
+  expect(L.plannerPrompt('rename the label', [])).not.toContain('Tools the agent has')
+  expect(L.PLANNER_SYSTEM).toContain('Never write that the agent cannot')
+  expect(L.PLANNER_SYSTEM).toContain('Cover every ask')
+  expect(L.PLANNER_SYSTEM).toContain('Never drop unfinished work')
+  // the plan itself tells the agent which side wins when the planner got its tools wrong
+  expect(L.planContext(sample([['Ask ChatGPT for the redesign', 'sonnet']], false, false), { unity: false })).toContain('cannot see your tools')
+  // only real work that is still open: no finished card, no step the deck adds to every plan by itself
+  expect(L.openForPlanner([card(1, 'Move banner'), card(2, 'Old step', 'done'), card(3, L.SMOKE_TITLE), card(4, L.REVIEW_TITLE), card(5, L.PLAN_REVIEW_TITLE), card(6, 'Ask ChatGPT', 'doing'), card(7, 'Dropped', 'skipped')])).toEqual(['Move banner', 'Ask ChatGPT'])
+  // a typed request while cards are open: the planner call carries them and the agent's servers
+  boot(on, {}, { context: { window: 200000, breakdown: { mcpTools: [{ serverName: 'claude-in-chrome', name: 'navigate', tokens: 100, isLoaded: true }] } } })
+  mock.store(on, { 'deck.tasks': [card(1, 'Move call announcement off turn text'), card(2, L.SMOKE_TITLE)] })
+  let seen = ''
+  on('model.complete', (_: unknown, e: any) => {
+    seen = String(e.prompt)
+    return { value: { isAnswered: true, text: planJson('medium'), usage: {} } } as any
+  })
+  on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }) as any)
+  await $.session.start({ cwd: '/tmp/x', surface: null, isInteractive: false } as any)
+  await $.prompt.submit(human('Ask ChatGPT about the suit slot UI design in satta pe satta'))
+  expect(seen).toContain('Open cards (unfinished steps of earlier requests):\n- Move call announcement off turn text')
+  expect(seen).not.toContain('Smoke test run')
+  expect(seen).toContain('claude-in-chrome')
+})

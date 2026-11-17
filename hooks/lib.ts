@@ -40,7 +40,10 @@ Rules:
 - A request that points back at the chat ("fix it", "do that", "the fixes above", "fix the X") means the work the last Assistant message proposed or named; plan exactly that. If the cut chat lines do not show what it means, keep the person's own words in "prompt" and plan one sonnet step; never invent a different task.
 - Default to isClear=true. Read "Recent conversation" and "Questions already asked and the answers" first: they are the person's own words and count as answers, even short ones like "yes", "both" or "all three" (they answer the question just before them). Never ask again anything already answered or implied there.
 - isClear=false only when one missing fact would change the work (target file, behaviour, scope, platform) and no sensible default exists. Then give at most 2 short, concrete questions and leave tasks empty. When the request is clear enough, skip questions and state any assumption inside "prompt".
-- Never ask what the project files, git history or the conversation can answer. A thing you cannot open (a web page behind a login) is not a question: plan the step with the tools the notes name, else around local files and config.
+- Never ask what the project files, git history or the conversation can answer. A thing you cannot open yourself (a web page behind a login) is not a question: the agent doing the work can open it, so plan the step.
+- You cannot see what the agent can do, and it can do much: a browser signed in as the person, other AI sites (ChatGPT, Gemini), an editor bridge; "Tools the agent has" names its servers. Never write that the agent cannot do, reach or contact something, never assume a limit, and never swap what was asked for a weaker thing (a brief for the person to paste, a note). When the message says to ask or use a named tool, site or service, plan exactly that step ("Ask ChatGPT for the redesign").
+- Cover every ask in the message. Count them: each gets a step, or for a question a line in "prompt" saying to answer it. Never call an ask out of scope, and never fold two different asks into one. Add no work the message did not ask for: "ask about a design" is the asking, not building what comes back.
+- "Open cards" are unfinished steps of earlier requests. A new message adds to that work unless it cancels or replaces it: keep every open card the new message does not settle or cancel, word for word, as tasks after the new steps, and say in "prompt" that the earlier work still stands. Never drop unfinished work without a word, and never ask whether to keep it: keeping is the default.
 - "Known about this person and project" holds their rules, tools and habits. Plan with them and never ask what they answer. A tool or site they say the person uses (a signed-in browser, an image or design tool, an editor bridge) is there to use: never write that it cannot be used, and never plan around it.
 - Work is in the project folder named in the request (code, editor tooling, or a Claude mod); do not assume a web app, browser or database unless the request says so.
 - prompt: the request rewritten for an AI coding agent: goal, constraints, files or areas, definition of done, how to verify. Caveman style: short blunt sentences, no filler or articles, but keep every file name, number and rule exact so the task is clear at a glance. Under 140 words.
@@ -56,7 +59,15 @@ Rules:
 - effort: how hard the main model must think for the whole request, judged by scope, not topic. low = an answer or a pick that needs no tools and no planning. medium = one known place, cause known. high = several files, an unknown cause, or a review of much code. xhigh = architecture, concurrency, security, a migration, or a retry after a failed attempt. A "yes" or "option B" that starts a build is judged as that build.
 - parallel=true only when the task edits different files from the tasks next to it and needs nothing they produce; those run at the same time. Split mechanical edits per file so they can run in parallel on Haiku.`
 
-export function plannerPrompt(ask: string, answers: string[], questions: string[] = [], recent: string[] = [], media = 0, known = ''): string {
+export function plannerPrompt(
+  ask: string,
+  answers: string[],
+  questions: string[] = [],
+  recent: string[] = [],
+  media = 0,
+  known = '',
+  more: { open?: string[]; tools?: string[] } = {},
+): string {
   const chat = recent.length ? `\n\nRecent conversation (oldest first):\n${recent.map(r => `- ${r}`).join('\n')}` : ''
   const qa = questions.length
     ? `\n\nQuestions already asked and the answers (the answers below were sent in order, each one after the questions):\n${questions.map((q, i) => `- Q${i + 1}: ${q}`).join('\n')}\n${answers.map(a => `- Answer: ${a}`).join('\n')}`
@@ -67,7 +78,9 @@ export function plannerPrompt(ask: string, answers: string[], questions: string[
     ? `\n\nThe person attached ${media} image(s) or file(s) you cannot see; the agent doing the work sees them. Assume they show whatever the request points at (layout, text, the wanted result): never ask about them or about anything they could answer.`
     : ''
   const notes = known.trim() ? `\n\nKnown about this person and project (their own rules, memory and instruction files):\n${known.trim()}` : ''
-  return `Request:\n${ask}${seen}${chat}${qa}${notes}`
+  const open = more.open?.length ? `\n\nOpen cards (unfinished steps of earlier requests):\n${more.open.map(t => `- ${t}`).join('\n')}` : ''
+  const tools = more.tools?.length ? `\n\nTools the agent has (MCP servers): ${more.tools.join(', ')}` : ''
+  return `Request:\n${ask}${seen}${chat}${qa}${open}${tools}${notes}`
 }
 
 /**
@@ -466,7 +479,9 @@ export function planContext(plan: Plan, opts: { unity?: boolean; unityVersion?: 
     ...[...plan.tasks, ...added].map((t, i) => `${i + 1}. [${TIER_LABEL[t.tier]}${t.parallel ? ' ∥' : ''}] ${t.title}`),
   ]
   return [
-    'Command Deck plan for this message (the person did not type this; follow it unless it is wrong):',
+    // the planner is a cheap call that never sees the agent's tools; a wrong "cannot be done" in a brief was once
+    // followed word for word, so the plan says which side wins
+    'Command Deck plan for this message (the person did not type this; follow it unless it is wrong). Its planner cannot see your tools: where it says a thing cannot be done, or skips an ask, the message wins:',
     `Brief: ${plan.prompt}`,
     'Steps:',
     ...steps,
@@ -892,6 +907,15 @@ export function withReviewTask<T extends Step>(tasks: T[], plan: Pick<Plan, 'cod
 // A wrong plan costs every step built on it, so a risky plan is read once before any code is written. The reviewer
 // gets the brief and the steps only: it judges the plan, it does not start the work.
 export const PLAN_REVIEW_TITLE = 'Plan review: subagent reads the plan before any code'
+
+/**
+ * The unfinished cards a new plan must know of, so a new message adds to earlier work instead of wiping it.
+ * Contract: open cards only, never the steps the deck adds to every plan by itself, at most `max`.
+ */
+export function openForPlanner(tasks: Task[], max = 8): string[] {
+  const own = [SMOKE_TITLE, SMOKE_TITLE_UNITY, REVIEW_TITLE, PLAN_REVIEW_TITLE]
+  return tasks.filter(t => (t.status === 'todo' || t.status === 'doing') && !own.includes(t.title)).map(t => t.title).slice(0, max)
+}
 export const PLAN_REVIEW_HOW = `How to run "${PLAN_REVIEW_TITLE}": before step 1, start one subagent with model "sonnet" that gets no history, only the brief and the step list above. Ask it, as a staff engineer, for at most 5 points: a wrong assumption, a missing step, a simpler route, a step that can break something. It may read the files the plan names and nothing else, and it writes no code. Change the plan where it is right, and say in one line what you changed and what you rejected.`
 
 /** The step a risky plan starts with, or none: a small plan, a plan with no code, and one that already has a plan review are left alone. */

@@ -703,30 +703,36 @@ async function projectName($: any): Promise<string> {
 /** A plan's steps as the board shows them: the review step for a risky plan, then the smoke test for one that changes code. */
 const planSteps = (plan: Plan) => L.withSmokeTask(L.withReviewTask(plan.tasks, plan, opt('freshReview', 1) > 0), plan.code, isUnity && plan.csharp === true)
 
-/** The person's rules, memory and instruction files for the planner, read fresh so a line saved a minute ago counts. */
-async function plannerKnown($: any): Promise<string> {
+/**
+ * The person's rules, memory and instruction files for the planner, read fresh so a line saved a minute ago counts,
+ * and the names of the agent's MCP servers, so the planner does not rule out a tool the agent has.
+ */
+async function plannerKnown($: any): Promise<{ known: string; tools: string[] }> {
   const files = [
     { label: 'Command Deck rules', text: await rulesText($) },
     { label: 'Command Deck project memory', text: await readFile($, memoryFile()) },
     { label: 'Command Deck conventions', text: await readFile($, `${DIR}/conventions.md`) },
   ]
+  let tools: string[] = []
   try {
     // the files the chat itself was given (CLAUDE.md, rules, the auto-memory index), by the engine's own list
     const u = await $.session.usage({ breakdown: 'summary' })
     for (const f of u?.context?.breakdown?.memoryFiles ?? []) files.push({ label: `${f.type}: ${String(f.path).split('/').pop()}`, text: await readFile($, String(f.path)) })
+    tools = [...new Set<string>((u?.context?.breakdown?.mcpTools ?? []).map((t: any) => String(t.serverName)))]
   } catch {
     /* the deck's own files still go */
   }
-  return L.plannerKnown(files)
+  return { known: L.plannerKnown(files), tools }
 }
 
 async function analyze($: any, ask: string, answers: string[], questions: string[] = [], media = 0): Promise<Plan | null> {
-  const known = await plannerKnown($)
+  const { known, tools } = await plannerKnown($)
+  const open = L.openForPlanner(await read($, tasksA))
   for (const model of ['haiku', 'sonnet']) {
     const r = await $.model.complete({
       model,
       system: L.PLANNER_SYSTEM,
-      prompt: L.plannerPrompt(ask, answers, questions, recent, media, known),
+      prompt: L.plannerPrompt(ask, answers, questions, recent, media, known, { open, tools }),
       maxTokens: 1500,
       effort: model === 'haiku' ? 'medium' : 'low',
       // the message waits for this call, so a slow planner is cut short and the message goes out unplanned
