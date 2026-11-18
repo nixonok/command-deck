@@ -1231,6 +1231,21 @@ async function autoPlan($: any, e: any): Promise<string | 'drop' | null> {
     remember('User', text)
     return null
   }
+  // planner off (the default): the agent has the whole chat, its tools and the images, so it plans its own work and
+  // the board follows its task list and the judge; a brief written from a few clipped lines only got in its way
+  if (opt('planner', 0) <= 0) {
+    if (pending) await update($, pendingA, () => null)
+    remember('User', text)
+    turnEffort = undefined
+    if (opt('autoEffort', 1) > 0) {
+      const r = await $.model.complete({ model: 'haiku', system: L.EFFORT_SYSTEM, prompt: L.effortPrompt(text, recent), maxTokens: 10, effort: 'low', timeoutMs: 8000 })
+      if (r.isAnswered) {
+        await addUsage($, 'haiku', { ...r.usage, model: 'haiku' })
+        turnEffort = L.parseEffort(r.text)
+      }
+    }
+    return null
+  }
   const ask = pending ? pending.ask : text
   const answers = pending ? [...pending.answers, text] : []
   const media = Array.isArray(e.attachments) ? e.attachments.length : 0

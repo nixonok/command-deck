@@ -1768,7 +1768,7 @@ test('board judge: a plan the answer did not follow is dropped, and the work the
   expect(all).toContain('Run LobbyRewardsShownTests')
 })
 
-test('planner: it is told the agent\'s tools and the unfinished cards, may not rule a tool out, and must cover every ask', async ($, on) => {
+test('planner: it is told the agent\'s tools and the unfinished cards, may not rule a tool out, and must cover every ask', { options: { planner: 1 } }, async ($, on) => {
   const p = L.plannerPrompt('ask about the suit slot UI in satta pe satta', [], [], [], 1, '', {
     open: ['Move call announcement off turn text', 'Ask ChatGPT for a Teen Patti redesign'],
     tools: ['claude-in-chrome', 'unity'],
@@ -1798,4 +1798,31 @@ test('planner: it is told the agent\'s tools and the unfinished cards, may not r
   expect(seen).toContain('Open cards (unfinished steps of earlier requests):\n- Move call announcement off turn text')
   expect(seen).not.toContain('Smoke test run')
   expect(seen).toContain('claude-in-chrome')
+})
+
+test('planner off (the default): the message goes as typed with no plan, the board is left alone, and one word sets the effort', async ($, on) => {
+  expect(L.parseEffort('high')).toBe('high')
+  expect(L.parseEffort('Level: xhigh.')).toBe('xhigh')
+  expect(L.parseEffort('no idea')).toBeUndefined()
+  expect(L.effortPrompt('fix the crash', ['User: hi'])).toContain('Request:\nfix the crash')
+  boot(on)
+  mock.store(on, { 'deck.tasks': [card(1, 'Move call announcement off turn text')] })
+  const systems: string[] = []
+  on('model.complete', (_: unknown, e: any) => {
+    systems.push(String(e.system))
+    return { value: { isAnswered: true, text: 'medium', usage: {} } } as any
+  })
+  let context: string[] = []
+  on('prompt.submit', (_: unknown, e: any) => {
+    context = [...(e.context ?? [])]
+    return { text: e.text } as any
+  })
+  await $.session.start({ cwd: '/tmp/x', surface: null, isInteractive: false } as any)
+  await $.prompt.submit(human('Ask ChatGPT about the suit slot UI design in satta pe satta, then fix the overlap'))
+  expect(systems).toEqual([L.EFFORT_SYSTEM])
+  expect(context.join('\n')).not.toContain('Command Deck plan for this message')
+  const ui = await $.ui.mount({ plugin: 'command-deck', surface: 'terminal', component: 'Pane', props: {}, requestId: 'command-deck' } as any)
+  const all = (await ui.findAll({ type: 'Text' })).map(x => x.text).join(' | ')
+  await ui.unmount()
+  expect(all).toContain('Move call announcement off turn text')
 })

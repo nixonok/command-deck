@@ -1,6 +1,6 @@
 {
   "name": "command-deck",
-  "version": "1.8.4",
+  "version": "1.9.0",
   "icon": "./.claude-plugin/icon.png",
   "description": "Plan with the right model and effort per task, verify gate, Unity compile gate, kanban board, usage and git panel, caveman mode, handoff and project memory.",
   "types": "./types/index.d.ts",
@@ -214,6 +214,12 @@
       "title": "Recent messages shown to the planner",
       "description": "How many of the latest chat messages the planner reads so it does not ask what the chat already settled. 0 sends none.",
       "default": 5
+    },
+    "planner": {
+      "type": "number",
+      "title": "Planner writes a brief and steps for each message (1 on, 0 off)",
+      "description": "Off, Claude plans its own work: the board follows its task list and the board judge, and one cheap call still picks the effort level. On, a Haiku planner rewrites each request into a brief with model-tagged steps that ride with the message. /command-deck-plan plans on demand either way.",
+      "default": 0
     },
     "judgeBoard": {
       "type": "number",

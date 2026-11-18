@@ -535,6 +535,21 @@ export const asEffort = (v: unknown): Effort | undefined => EFFORTS.find(x => x 
 const rank = (e: Effort): number => EFFORTS.indexOf(e)
 
 /** A level the person named in the message ("effort: low", "max effort"): it is used as named. */
+// With the planner off, the model doing the work plans it; one cheap word still says how hard it must think.
+export const EFFORT_SYSTEM = `You say how hard an AI coding agent must think for a request, judged by scope, not topic. Reply with ONE word and nothing else:
+low = an answer or a pick that needs no tools and no planning.
+medium = one known place, cause known.
+high = several files, an unknown cause, or a review of much code.
+xhigh = architecture, concurrency, security, a migration, or a retry after a failed fix.
+When unsure, say high.`
+export const effortPrompt = (ask: string, recent: string[] = []): string =>
+  `${recent.length ? `Recent conversation (oldest first):\n${recent.map(r => `- ${r}`).join('\n')}\n\n` : ''}Request:\n${clip(ask, 2000)}`
+/** The level in the reply, or undefined (the turn then runs at the session's own level). */
+export function parseEffort(raw: unknown): Effort | undefined {
+  const m = /\b(xhigh|low|medium|high)\b/i.exec(String(raw ?? ''))
+  return m ? asEffort(m[1]!.toLowerCase()) : undefined
+}
+
 export function namedEffort(text: string): Effort | undefined {
   const m = /\b(?:effort\s*[:=]?\s*(low|medium|high|xhigh|max)|(low|medium|high|xhigh|max)\s+effort)\b/i.exec(text)
   return m ? asEffort(m[1] ?? m[2]) : undefined
