@@ -65,6 +65,8 @@ let lastAnswer = ''
 // carry on: the deck's own sends since the last typed message, the open cards at the last send, and the run's notes
 // file; a typed message starts a new one (the object is replaced, so work begun for the old run can tell it is stale)
 // `held` is the notes not yet on disk: a file is written only for a run the deck itself carried on
+// the board on its way into the fresh chat the deck is opening (a new chat has a new id, so nothing is stored for it yet)
+let boardCarry: { tasks: Task[]; goal: string } | null = null
 type Run = { sent: number; stalled: number; open: number; steps: number; notes: string; held: string; isWrapUp: boolean; isOver: boolean }
 const newRun = (): Run => ({ sent: 0, stalled: 0, open: 0, steps: 0, notes: '', held: '', isWrapUp: false, isOver: false })
 let run = newRun()
@@ -442,11 +444,26 @@ async function openHistoryFolder($: any) {
   }
 }
 
+// The board belongs to one chat. It was once kept under one key for every chat and project, so each chat loaded and
+// overwrote the others' cards: work finished elsewhere sat in Todo here for good, with no answer here to close it.
+// Invariant: a chat reads and writes only the board under its own session id.
+const BOARD_DAYS = 14
+async function boardKeys($: any): Promise<{ id: string; tasks: string; goal: string }> {
+  let id = 'none'
+  try {
+    id = String((await $.session.id()) || 'none')
+  } catch {
+    /* no id: this process keeps its own board under 'none' */
+  }
+  return { id, tasks: `deck.tasks.${id}`, goal: `deck.goal.${id}` }
+}
+
 async function save($: any) {
   await archive($)
   try {
-    await $.store.set('deck.tasks', await read($, tasksA))
-    await $.store.set('deck.goal', await read($, goalA))
+    const key = await boardKeys($)
+    await $.store.set(key.tasks, await read($, tasksA))
+    await $.store.set(key.goal, await read($, goalA))
     await $.store.set('deck.pending', await read($, pendingA))
     await $.store.set(await savingsKey($), await read($, savingsA))
   } catch {
@@ -519,8 +536,26 @@ async function load($: any) {
   statsDay = L.dayKey(await $.clock.now())
   const stats = ((await $.store.get(`deck.effortStats.${statsDay}`).catch(() => undefined)) as Record<string, L.EffortStat> | undefined) ?? {}
   await update($, effortStatsA, () => stats)
-  const tasks = ((await $.store.get('deck.tasks')) as Task[] | undefined) ?? []
-  const goal = ((await $.store.get('deck.goal')) as string | undefined) ?? ''
+  const key = await boardKeys($)
+  // a chat the deck itself moved to (fresh chat) keeps the board it came with; any other new chat starts empty
+  const carried = boardCarry
+  boardCarry = null
+  const tasks = ((await $.store.get(key.tasks)) as Task[] | undefined) ?? carried?.tasks ?? []
+  const goal = ((await $.store.get(key.goal)) as string | undefined) ?? carried?.goal ?? ''
+  try {
+    // boards of chats not opened for a while are dropped, so the store does not grow for ever
+    const now = await $.clock.now()
+    const seen = { ...(((await $.store.get('deck.sessions')) as Record<string, number> | undefined) ?? {}), [key.id]: now }
+    for (const [id, at] of Object.entries(seen)) {
+      if (now - at < BOARD_DAYS * 86_400_000) continue
+      delete seen[id]
+      await $.store.delete(`deck.tasks.${id}`)
+      await $.store.delete(`deck.goal.${id}`)
+    }
+    await $.store.set('deck.sessions', seen)
+  } catch {
+    /* tidying is a convenience */
+  }
   // questions are never carried into a new session: they would cling to the pane and ask what was answered
   const pending = null as Pending | null
   await $.store.set('deck.pending', null).catch(() => undefined)
@@ -1112,6 +1147,7 @@ async function addHistory($: any, title: string, tokens: number) {
 
 async function runClean($: any, ask: CleanAsk): Promise<string> {
   try {
+    boardCarry = { tasks: await read($, tasksA), goal: await read($, goalA) }
     await $.command.run({ command: 'clear', args: '' })
     await addSaving('fresh', ask.shed, $)
     deferServers = new Set()

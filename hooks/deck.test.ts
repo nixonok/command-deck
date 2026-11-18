@@ -162,6 +162,7 @@ test('caveman, clean code, auto-plan and Auto Clean are always on: no switch, an
   mock.clock(on, { now: 1_791_868_793_562 })
   mock.store(on, { 'deck.cave': false, 'deck.clean': false, 'deck.auto': false, 'deck.autoClean': false })
   on('session.start', () => ({ cwd: '/tmp/x' }) as any)
+  on('session.id', () => ({ value: 's1' }) as any)
   on('command.register', () => ({ value: undefined }) as any)
   on('ui.open', () => ({ value: undefined }) as any)
   on('process.run', () => ({ value: { stdout: '', stderr: '', code: 1 } }) as any)
@@ -252,6 +253,7 @@ test('the pane draws on the terminal and the desktop', async ($, on) => {
     'deck.history': [{ at: 1_791_868_793_562, title: 'Did a thing', tier: 'haiku', status: 'done', tokens: 0 }],
   })
   on('session.start', () => ({ cwd: '/tmp/x' }) as any)
+  on('session.id', () => ({ value: 's1' }) as any)
   on('command.register', () => ({ value: undefined }) as any)
   on('ui.open', () => ({ value: undefined }) as any)
   on('process.run', () => ({ value: { stdout: '', stderr: '', code: 1 } }) as any)
@@ -443,8 +445,9 @@ test('Graphify calls are the question commands, not the build ones', () => {
 
 test('board follows the chat: TodoWrite completes a plan card and adds a new one, TaskCreate and TaskUpdate do the same', async ($, on) => {
   mock.clock(on, { now: 1_791_868_793_562 })
-  mock.store(on, { 'deck.tasks': [card(1, 'Map the data flow of the board'), card(2, 'Fix done tasks staying in ToDo')] })
+  mock.store(on, { 'deck.tasks.s1': [card(1, 'Map the data flow of the board'), card(2, 'Fix done tasks staying in ToDo')] })
   on('session.start', () => ({ cwd: '/tmp/x' }) as any)
+  on('session.id', () => ({ value: 's1' }) as any)
   on('command.register', () => ({ value: undefined }) as any)
   on('ui.open', () => ({ value: undefined }) as any)
   on('process.run', () => ({ value: { stdout: '', stderr: '', code: 1 } }) as any)
@@ -516,6 +519,7 @@ test('token saved: a Graphify query counts and its row turns live; every tool ke
   mock.clock(on, { now: 1_791_868_793_562 })
   mock.store(on, {})
   on('session.start', () => ({ cwd: '/tmp/x' }) as any)
+  on('session.id', () => ({ value: 's1' }) as any)
   on('command.register', () => ({ value: undefined }) as any)
   on('ui.open', () => ({ value: undefined }) as any)
   on('process.run', () => ({ value: { stdout: '', stderr: '', code: 1 } }) as any)
@@ -596,8 +600,9 @@ test('plan: the smoke test card joins plans that change code only', () => {
 
 test('board follows agents and replies without a plan: agent card Doing then done, a Done line closes a card', async ($, on) => {
   mock.clock(on, { now: 1_791_868_793_562 })
-  mock.store(on, { 'deck.tasks': [card(1, 'Register GA dimensions')] })
+  mock.store(on, { 'deck.tasks.s1': [card(1, 'Register GA dimensions')] })
   on('session.start', () => ({ cwd: '/tmp/x' }) as any)
+  on('session.id', () => ({ value: 's1' }) as any)
   on('command.register', () => ({ value: undefined }) as any)
   on('ui.open', () => ({ value: undefined }) as any)
   on('process.run', () => ({ value: { stdout: '', stderr: '', code: 1 } }) as any)
@@ -629,6 +634,7 @@ test('token saved: CMD Deck sums the deck and every tool, shown last under a lin
   mock.clock(on, { now: 1_791_868_793_562 })
   mock.store(on, {})
   on('session.start', () => ({ cwd: '/tmp/x' }) as any)
+  on('session.id', () => ({ value: 's1' }) as any)
   on('command.register', () => ({ value: undefined }) as any)
   on('ui.open', () => ({ value: undefined }) as any)
   on('process.run', () => ({ value: { stdout: '', stderr: '', code: 1 } }) as any)
@@ -648,8 +654,9 @@ test('token saved: CMD Deck sums the deck and every tool, shown last under a lin
 
 test('board judge: an answer without Done/Skip lines still closes the cards it settles', async ($, on) => {
   mock.clock(on, { now: 1_791_868_793_562 })
-  mock.store(on, { 'deck.tasks': [card(1, 'Confirm /ws rate rule live in Cloudflare'), card(2, 'Smoke test prod /ws and /live'), card(3, 'Write release notes')] })
+  mock.store(on, { 'deck.tasks.s1': [card(1, 'Confirm /ws rate rule live in Cloudflare'), card(2, 'Smoke test prod /ws and /live'), card(3, 'Write release notes')] })
   on('session.start', () => ({ cwd: '/tmp/x' }) as any)
+  on('session.id', () => ({ value: 's1' }) as any)
   on('command.register', () => ({ value: undefined }) as any)
   on('ui.open', () => ({ value: undefined }) as any)
   on('process.run', () => ({ value: { stdout: '', stderr: '', code: 1 } }) as any)
@@ -761,6 +768,7 @@ const boot = (on: any, files: Record<string, string> = {}, usage?: unknown, run?
   const written: Record<string, string> = { ...files }
   clock = mock.clock(on, { now: 1_791_868_793_562 })
   on('session.start', () => ({ cwd: '/tmp/x' }) as any)
+  on('session.id', () => ({ value: 's1' }) as any)
   on('command.register', () => ({ value: undefined }) as any)
   on('ui.open', () => ({ value: undefined }) as any)
   on('process.run', (_: unknown, e: any) => ({ value: run?.(e.argv ?? e.command ?? Object.values(e)[0]) ?? { stdout: '', stderr: '', exitCode: 1 } }) as any)
@@ -1012,7 +1020,7 @@ test('project memory: lasting facts leave the handoff note, join the memory file
 
 test('pane: the minimized form is a glance with no buttons, and the move buttons show only while arranging', async ($, on) => {
   boot(on)
-  mock.store(on, { 'deck.tasks': [card(1, 'Map the data flow of the board', 'done'), card(2, 'Fix done tasks staying in ToDo')] })
+  mock.store(on, { 'deck.tasks.s1': [card(1, 'Map the data flow of the board', 'done'), card(2, 'Fix done tasks staying in ToDo')] })
   await $.session.start({ cwd: '/tmp/x', surface: null, isInteractive: false } as any)
   const mount = (props: object) => $.ui.mount({ plugin: 'command-deck', surface: 'desktop', component: 'Pane', props, requestId: 'command-deck' } as any)
   const small = await mount({ placement: 'widget' })
@@ -1047,7 +1055,7 @@ test('verify gate: nothing runs until the person allows the exact command; a pas
     ran.push(argv)
     return { stdout: 'ok 1\nFAIL board.test', stderr: '', exitCode }
   })
-  mock.store(on, { 'deck.tasks': [card(1, L.SMOKE_TITLE)] })
+  mock.store(on, { 'deck.tasks.s1': [card(1, L.SMOKE_TITLE)] })
   on('tool.call', () => ({ result: {} }) as any)
   on('turn.complete', () => ({ text: '' }) as any)
   on('ui.toast', () => ({ value: undefined }) as any)
@@ -1500,7 +1508,7 @@ test('plan review and goal: a risky plan starts with a plan review numbered 0, a
 
 test('compaction: the summary is told what to keep unless the person said, and file rules are given again afterwards', async ($, on) => {
   boot(on, { 'rules-ts.md': 'Use named exports only.' })
-  mock.store(on, { 'deck.tasks': [card(1, 'Fix the relay timeout'), card(2, 'Old work', 'done')] })
+  mock.store(on, { 'deck.tasks.s1': [card(1, 'Fix the relay timeout'), card(2, 'Old work', 'done')] })
   on('tool.call', () => ({ result: {} }) as any)
   const told: (string | undefined)[] = []
   const MESSAGES = [{ role: 'user', text: 'summary', toolUses: [] }]
@@ -1669,8 +1677,9 @@ test('carry on: the gate stops at the cap, on a stall, in save mode, and a broke
 
 test('carry on: open cards and a go verdict send the next step; a stop after that asks for one final report', async ($, on) => {
   mock.clock(on, { now: 1_791_868_793_562 })
-  mock.store(on, { 'deck.tasks': [card(1, 'Add pause button'), card(2, 'Wire pause to GameManager')] })
+  mock.store(on, { 'deck.tasks.s1': [card(1, 'Add pause button'), card(2, 'Wire pause to GameManager')] })
   on('session.start', () => ({ cwd: '/tmp/x' }) as any)
+  on('session.id', () => ({ value: 's1' }) as any)
   on('command.register', () => ({ value: undefined }) as any)
   on('ui.open', () => ({ value: undefined }) as any)
   on('ui.toast', () => ({ value: undefined }) as any)
@@ -1716,8 +1725,9 @@ test('carry on: open cards and a go verdict send the next step; a stop after tha
 
 test('carry on: an answer that waits on the person sends nothing and leaves no notes file', async ($, on) => {
   mock.clock(on, { now: 1_791_868_793_562 })
-  mock.store(on, { 'deck.tasks': [card(1, 'Add pause button')] })
+  mock.store(on, { 'deck.tasks.s1': [card(1, 'Add pause button')] })
   on('session.start', () => ({ cwd: '/tmp/x' }) as any)
+  on('session.id', () => ({ value: 's1' }) as any)
   on('command.register', () => ({ value: undefined }) as any)
   on('ui.open', () => ({ value: undefined }) as any)
   on('process.run', () => ({ value: { stdout: '', stderr: '', code: 1 } }) as any)
@@ -1747,8 +1757,9 @@ test('board judge: a plan the answer did not follow is dropped, and the work the
   expect(L.parseJudge('{"done":[],"skip":[1,2],"todo":["Run LobbyRewardsShownTests","  ","Fix restore so game reopens",7,"a","b","c"]}', open).todo).toEqual(['Run LobbyRewardsShownTests', 'a', 'b'])
   expect(L.parseJudge('{"done":[1],"todo":"run tests"}', open).todo).toEqual([])
   mock.clock(on, { now: 1_791_868_793_562 })
-  mock.store(on, { 'deck.tasks': open })
+  mock.store(on, { 'deck.tasks.s1': open })
   on('session.start', () => ({ cwd: '/tmp/x' }) as any)
+  on('session.id', () => ({ value: 's1' }) as any)
   on('command.register', () => ({ value: undefined }) as any)
   on('ui.open', () => ({ value: undefined }) as any)
   on('process.run', () => ({ value: { stdout: '', stderr: '', code: 1 } }) as any)
@@ -1786,7 +1797,7 @@ test('planner: it is told the agent\'s tools and the unfinished cards, may not r
   expect(L.openForPlanner([card(1, 'Move banner'), card(2, 'Old step', 'done'), card(3, L.SMOKE_TITLE), card(4, L.REVIEW_TITLE), card(5, L.PLAN_REVIEW_TITLE), card(6, 'Ask ChatGPT', 'doing'), card(7, 'Dropped', 'skipped')])).toEqual(['Move banner', 'Ask ChatGPT'])
   // a typed request while cards are open: the planner call carries them and the agent's servers
   boot(on, {}, { context: { window: 200000, breakdown: { mcpTools: [{ serverName: 'claude-in-chrome', name: 'navigate', tokens: 100, isLoaded: true }] } } })
-  mock.store(on, { 'deck.tasks': [card(1, 'Move call announcement off turn text'), card(2, L.SMOKE_TITLE)] })
+  mock.store(on, { 'deck.tasks.s1': [card(1, 'Move call announcement off turn text'), card(2, L.SMOKE_TITLE)] })
   let seen = ''
   on('model.complete', (_: unknown, e: any) => {
     seen = String(e.prompt)
@@ -1806,7 +1817,7 @@ test('planner off (the default): the message goes as typed with no plan, the boa
   expect(L.parseEffort('no idea')).toBeUndefined()
   expect(L.effortPrompt('fix the crash', ['User: hi'])).toContain('Request:\nfix the crash')
   boot(on)
-  mock.store(on, { 'deck.tasks': [card(1, 'Move call announcement off turn text')] })
+  mock.store(on, { 'deck.tasks.s1': [card(1, 'Move call announcement off turn text')] })
   const systems: string[] = []
   on('model.complete', (_: unknown, e: any) => {
     systems.push(String(e.system))
@@ -1825,4 +1836,49 @@ test('planner off (the default): the message goes as typed with no plan, the boa
   const all = (await ui.findAll({ type: 'Text' })).map(x => x.text).join(' | ')
   await ui.unmount()
   expect(all).toContain('Move call announcement off turn text')
+})
+
+test('board: each chat keeps its own board; another chat\'s cards and the old shared board are never loaded or overwritten', async ($, on) => {
+  const kept: Record<string, unknown> = {
+    'deck.tasks': [card(1, 'Old shared card')],
+    'deck.tasks.other': [card(1, 'Card of another chat')],
+    'deck.tasks.s1': [card(1, 'Card of this chat')],
+    'deck.sessions': { other: 1_791_868_793_562 - 3 * 86_400_000, stale: 1_791_868_793_562 - 30 * 86_400_000 },
+    'deck.tasks.stale': [card(1, 'Card of a chat last opened a month ago')],
+  }
+  on('store.get', (_: unknown, e: any) => ({ value: kept[String(e.key)] }) as any)
+  on('store.set', (_: unknown, e: any) => {
+    kept[String(e.key)] = e.value
+    return { value: undefined } as any
+  })
+  on('store.delete', (_: unknown, e: any) => {
+    delete kept[String(e.key)]
+    return { value: undefined } as any
+  })
+  mock.clock(on, { now: 1_791_868_793_562 })
+  on('session.start', () => ({ cwd: '/tmp/x' }) as any)
+  on('session.id', () => ({ value: 's1' }) as any)
+  on('command.register', () => ({ value: undefined }) as any)
+  on('ui.open', () => ({ value: undefined }) as any)
+  on('process.run', () => ({ value: { stdout: '', stderr: '', code: 1 } }) as any)
+  on('session.usage', () => ({ value: undefined }) as any)
+  on('fs.write', () => ({ value: undefined }) as any)
+  on('fs.exists', () => ({ value: false }) as any)
+  on('turn.complete', () => ({ text: '' }) as any)
+  on('model.complete', () => ({ value: { isAnswered: false, text: '', usage: {} } }) as any)
+  await $.session.start({ cwd: '/tmp/x', surface: null, isInteractive: false } as any)
+  await $.turn.complete({ answer: 'Did it.\nDone: Card of this chat', reason: 'answer' } as any)
+  await new Promise(r => setTimeout(r, 30))
+  const ui = await $.ui.mount({ plugin: 'command-deck', surface: 'terminal', component: 'Pane', props: {}, requestId: 'command-deck' } as any)
+  const all = (await ui.findAll({ type: 'Text' })).map(x => x.text).join(' | ')
+  await ui.unmount()
+  expect(all).toContain('Card of this chat')
+  expect(all).not.toContain('Card of another chat')
+  expect(all).not.toContain('Old shared card')
+  expect((kept['deck.tasks.s1'] as Task[])[0]!.status).toBe('done')
+  expect(kept['deck.tasks.other']).toEqual([card(1, 'Card of another chat')])
+  expect(kept['deck.tasks']).toEqual([card(1, 'Old shared card')])
+  // a chat not opened for 14 days loses its stored board; a recent one keeps it
+  expect(kept['deck.tasks.stale']).toBeUndefined()
+  expect(Object.keys(kept['deck.sessions'] as object).sort()).toEqual(['other', 's1'])
 })
