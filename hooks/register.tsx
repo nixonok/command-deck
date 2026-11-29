@@ -62,6 +62,9 @@ let isCompacting = false
 let isFreshDue = false
 // the main agent's last reply, kept for the handoff because a clear wipes it from the screen
 let lastAnswer = ''
+// the person's last typed messages, word for word, for the handoff: a summary alone can drop which item of a
+// multi-step request was in hand
+const recentAsks: string[] = []
 // carry on: the deck's own sends since the last typed message, the open cards at the last send, and the run's notes
 // file; a typed message starts a new one (the object is replaced, so work begun for the old run can tell it is stale)
 // `held` is the notes not yet on disk: a file is written only for a run the deck itself carried on
@@ -998,6 +1001,16 @@ async function finish($: any) {
 }
 
 // ------------------------------------------------------------ handoff
+/** The live work file a chat keeps during multi-step work (request, checklist, next action); '' when there is none. */
+async function readLiveWork($: any): Promise<string> {
+  try {
+    const path = `${DIR}/now.md`
+    return (await $.fs.exists(path)) ? L.clip(String(await $.fs.read(path)), 6000) : ''
+  } catch {
+    return ''
+  }
+}
+
 async function handoff($: any): Promise<string> {
   await refreshGit($)
   const now = await $.clock.now()
@@ -1036,6 +1049,8 @@ async function handoff($: any): Promise<string> {
       date: L.dayKey(now),
       contextPct: limits.ctxPct,
       lastAnswer: L.clip(lastAnswer, 4000),
+      recentAsks,
+      liveWork: await readLiveWork($),
     }),
   )
   await writeProgress($)
@@ -1519,6 +1534,10 @@ export const register: Register = (on, options) => {
         if (mode >= 2) return { drop: `${msg} Send again to continue, or /command-deck fresh to start a small new chat.` }
         $.ui.toast(msg)
       }
+    }
+    if (HUMAN.has(String(e.origin?.kind)) && e.text.trim() && !e.text.trim().startsWith('/')) {
+      recentAsks.push(L.clip(e.text.trim(), 1500))
+      if (recentAsks.length > 6) recentAsks.shift()
     }
     const isBusy = isTurnLive || isRunning || isCompacting || agentTask.size > 0
     const media = Array.isArray(e.attachments) ? e.attachments.length : 0

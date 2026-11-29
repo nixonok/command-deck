@@ -740,6 +740,8 @@ export function handoffMarkdown(args: {
   summary?: string
   lastAnswer?: string
   memory?: string
+  recentAsks?: string[]
+  liveWork?: string
 }): string {
   const g = args.git
   return [
@@ -748,6 +750,8 @@ export function handoffMarkdown(args: {
     "Start of the new chat: read this file, then do only what the person's message asks. Goal and Tasks are the deck's plan and may be stale: never start them on your own, and if they disagree with Where things stand or the Last answer, trust those and ask.",
     '',
     ...(args.summary ? ['## Where things stand', args.summary.trim(), ''] : []),
+    ...(args.recentAsks?.length ? ['## The person\'s recent requests (word for word, oldest first)', ...args.recentAsks.map(a => `> ${a.trim().replace(/\n/g, '\n> ')}\n`), ''] : []),
+    ...(args.liveWork?.trim() ? ['## Live work file (.claude/deck/now.md, kept by the last chat)', args.liveWork.trim(), ''] : []),
     ...(args.lastAnswer?.trim() ? ['## Last answer (the person read this just before the clear)', args.lastAnswer.trim(), ''] : []),
     '## Goal',
     args.goal || '(none set)',
@@ -773,7 +777,7 @@ export function handoffMarkdown(args: {
 
 // ---------------------------------------------------------------- tips
 
-export const HANDOFF_ASK = `Write a handoff note for a fresh chat that continues this work. Plain markdown bullets, under 250 words: what was being built and why, decisions made, what is finished, what is half done (file:line where useful), known problems, and the very next step. Facts only; no greetings.`
+export const HANDOFF_ASK = `Write a handoff note for a fresh chat that continues this work. Plain markdown bullets, under 600 words: what was being built and why, decisions made, what is finished, what is half done (file:line where useful), known problems, and the very next step. Name the exact place being worked on (the app area, screen, scene or page, the device size or orientation, the files) so a fresh chat knows where to look without guessing; \"the banner fix\" alone is not enough. If the person gave a multi-step request (go through each item, one by one), list every item and mark which are done, which is in progress and which are untouched. Facts only; no greetings.`
 
 /** The handoff prompt anchored on the current goal and the unfinished board cards, so the note describes this goal
  * (not an older topic from earlier in the chat) and what was mid-way when the chat ended. */

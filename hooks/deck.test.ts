@@ -121,6 +121,16 @@ test('handoff carries rules, repo state and only the open tasks as next steps', 
   expect(withAnswer.indexOf('## Last answer')).toBeLessThan(withAnswer.indexOf('## Goal'))
 })
 
+test('handoff keeps the recent requests word for word and the live work file, before the plan', () => {
+  const md = L.handoffMarkdown({ goal: 'g', tasks: [], rules: '', git: null, date: 'd', recentAsks: ['fix each game\none by one'], liveWork: '- [x] Call Break\n- [ ] Hearts' })
+  expect(md).toContain('> fix each game\n> one by one')
+  expect(md).toContain('## Live work file')
+  expect(md).toContain('- [ ] Hearts')
+  expect(md.indexOf('## Live work file')).toBeLessThan(md.indexOf('## Goal'))
+  expect(L.handoffMarkdown({ goal: 'g', tasks: [], rules: '', git: null, date: 'd' })).not.toContain('recent requests')
+  expect(L.handoffAsk('g', [])).toContain('Name the exact place being worked on')
+})
+
 test('fresh chat: a carried message is done, otherwise the new chat reads and waits instead of starting tasks', () => {
   expect(L.freshPrompt('h.md', 'fix the deck')).toContain('Then do this:\n\nfix the deck')
   const bare = L.freshPrompt('h.md')
