@@ -1,9 +1,12 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
+import * as F from './flight'
 import * as L from './lib'
 import * as G from './guidelines'
-import type { CtxPart, CtxServer, Draft, GitInfo, Hist, Learn, Limits, Pending, Plan, Savings, Task } from '../types'
+import { drawLive } from './panels'
+import { agentStepEnded, agentStepStarted, appended, callBegan, callEnded, callOver, checked, compacted, completed, getCards, mainStepEnded, mainStepStarted, noteMode, offered, readMono, resetLive, safe, spawned, turnStarted } from './watch'
+import type { CtxPart, CtxServer, GitInfo, Hist, Learn, Limits, Savings, Task } from '../types'
 
 const PANE = 'command-deck'
 // absolute once load() has run: a relative path would follow the shell's working directory and scatter .claude folders through the project
@@ -12,26 +15,20 @@ let DIR = '.claude/deck'
 let VERSION = ''
 
 const tasksA = atom({ plugin: 'command-deck', key: 'tasks' } as const, [] as Task[])
-const goalA = atom({ plugin: 'command-deck', key: 'goal' } as const, '')
-const pendingA = atom({ plugin: 'command-deck', key: 'pending' } as const, null as Pending | null)
 const usageA = atom({ plugin: 'command-deck', key: 'usage' } as const, {} as Record<string, number>)
 const savingsA = atom({ plugin: 'command-deck', key: 'savings' } as const, L.ZERO_SAVINGS)
 const gitA = atom({ plugin: 'command-deck', key: 'git' } as const, null as GitInfo | null)
 // RTK runs outside the chat, so its state and today's savings come from its own CLI; null until first checked
 const rtkA = atom({ plugin: 'command-deck', key: 'rtk' } as const, null as { state: L.ToolState; saved: number } | null)
 const limitsA = atom({ plugin: 'command-deck', key: 'limits' } as const, { ctxWindow: 0, ctxPct: 0 } as Limits)
-const frameA = atom({ plugin: 'command-deck', key: 'frame' } as const, 0)
 const tipA = atom({ plugin: 'command-deck', key: 'tip' } as const, 0)
 // a clean waiting for the person's yes or skip; the handoff is already written when this is set
 type CleanAsk = { path: string; first: string; carry?: string; shed: number }
 const learnA = atom({ plugin: 'command-deck', key: 'learn' } as const, null as Learn | null)
-const draftA = atom({ plugin: 'command-deck', key: 'draft' } as const, {} as Record<string, Draft>)
-const answeredA = atom({ plugin: 'command-deck', key: 'answered' } as const, false)
 const histA = atom({ plugin: 'command-deck', key: 'history' } as const, [] as Hist[])
 const orderA = atom({ plugin: 'command-deck', key: 'order' } as const, null as string[] | null)
 // Git and History start minimized; the person can open them and the choice is kept
 const minA = atom({ plugin: 'command-deck', key: 'min' } as const, { GIT: true, HISTORY: true, 'DEAD WEIGHT': true } as Record<string, boolean>)
-// History shows the newest 15 entries; true shows every stored entry
 // arrange mode shows the move buttons on every section; off, a section header holds only its fold button
 const arrangeA = atom({ plugin: 'command-deck', key: 'arrange' } as const, false)
 // the effort level the deck is sending this turn's requests with; '' when it leaves the session's own level
@@ -49,12 +46,7 @@ const hintA = atom({ plugin: 'command-deck', key: 'hint' } as const, null as Hin
 type WeightView = { book: L.WeightBook; pruned: string[] }
 const weightA = atom({ plugin: 'command-deck', key: 'weight' } as const, { book: L.newBook(0), pruned: [] } as WeightView)
 const LEARN = 'command-deck-learn'
-const CHOICES = ['Yes', 'No', 'Not sure']
-let fromPanel = false
 
-type Done = { answer: string; tokens: number }
-
-let isRunning = false
 let isNudged = false
 let isCompacting = false
 // the context passed autoFreshPct: the next typed message moves to a fresh chat (never mid-turn, never before the
@@ -68,8 +60,8 @@ const recentAsks: string[] = []
 // carry on: the deck's own sends since the last typed message, the open cards at the last send, and the run's notes
 // file; a typed message starts a new one (the object is replaced, so work begun for the old run can tell it is stale)
 // `held` is the notes not yet on disk: a file is written only for a run the deck itself carried on
-// the board on its way into the fresh chat the deck is opening (a new chat has a new id, so nothing is stored for it yet)
-let boardCarry: { tasks: Task[]; goal: string } | null = null
+// the to-do list on its way into the fresh chat the deck is opening (a new chat has a new id, so nothing is stored for it yet)
+let boardCarry: Task[] | null = null
 type Run = { sent: number; stalled: number; open: number; steps: number; notes: string; held: string; isWrapUp: boolean; isOver: boolean }
 const newRun = (): Run => ({ sent: 0, stalled: 0, open: 0, steps: 0, notes: '', held: '', isWrapUp: false, isOver: false })
 let run = newRun()
@@ -89,7 +81,7 @@ let hasGraft = false
 let graftUsedTurn = false
 let graftNudgedTurn = false
 let graftNudges = 0
-// effort routing: the planner's level for the current request (kept across short follow-ups), a level the person
+// effort routing: the level picked for the current request (kept across short follow-ups), a level the person
 // named, the level of the last main request, and what each model family proved about changing levels
 let turnEffort: L.Effort | undefined
 let namedLevel: L.Effort | undefined
@@ -121,9 +113,6 @@ const fails = new Map<string, { key: string; n: number }>()
 // the level the turn's main requests went out at, for the effort record
 let turnSent: string | undefined
 let statsDay = ''
-let spin: { cancel: () => void } | null = null
-const completions = new Map<string, Done>()
-const waiters = new Map<string, (d: Done) => void>()
 let cfg: Record<string, unknown> = {}
 
 function opt(name: string, fallback: number): number {
@@ -340,7 +329,7 @@ async function verifyPassed($: any, what: string) {
 async function verifyFailed($: any, f: { what: string; exitCode?: number; output: string }) {
   const text = L.verifyFailText(f.what, f.exitCode, f.output)
   await update($, verifyA, () => ({ state: 'fail' as const, command: f.what, note: f.output.trim().split('\n').filter(Boolean).pop()?.slice(0, 120) }))
-  const isBusy = isTurnLive || isRunning || isCompacting
+  const isBusy = isTurnLive || isCompacting
   if (verifySends < L.VERIFY_MAX_SENDS && !isBusy) {
     verifySends += 1
     $.ui.toast(`Verify failed: ${f.what}. Sent back to the model.`)
@@ -442,16 +431,6 @@ async function keepRule($: any, shown: string) {
   }
 }
 
-/** Hands the brief's "done when" to Claude Code's own /goal, which keeps the work going until it holds. */
-async function runGoal($: any, done: string) {
-  try {
-    await $.command.run({ command: 'goal', args: done })
-    $.ui.toast('Goal set from the brief: Claude keeps working until it holds.')
-  } catch (err) {
-    $.ui.toast(`Could not set the goal (needs Claude Code with /goal): ${String((err as Error)?.message ?? err)}`)
-  }
-}
-
 async function openHistoryFolder($: any) {
   try {
     if (!(await $.fs.exists(histFile()))) await $.fs.write(histFile(), '# Command Deck history\n')
@@ -476,14 +455,14 @@ async function openHistoryFolder($: any) {
 // overwrote the others' cards: work finished elsewhere sat in Todo here for good, with no answer here to close it.
 // Invariant: a chat reads and writes only the board under its own session id.
 const BOARD_DAYS = 14
-async function boardKeys($: any): Promise<{ id: string; tasks: string; goal: string }> {
+async function boardKeys($: any): Promise<{ id: string; tasks: string }> {
   let id = 'none'
   try {
     id = String((await $.session.id()) || 'none')
   } catch {
     /* no id: this process keeps its own board under 'none' */
   }
-  return { id, tasks: `deck.tasks.${id}`, goal: `deck.goal.${id}` }
+  return { id, tasks: `deck.tasks.${id}` }
 }
 
 async function save($: any) {
@@ -491,20 +470,24 @@ async function save($: any) {
   try {
     const key = await boardKeys($)
     await $.store.set(key.tasks, await read($, tasksA))
-    await $.store.set(key.goal, await read($, goalA))
-    await $.store.set('deck.pending', await read($, pendingA))
     await $.store.set(await savingsKey($), await read($, savingsA))
   } catch {
     /* the store is a convenience; the dated files are the record */
   }
 }
 
-const DEFAULT_ORDER = ['BOARD', 'BRIEF', 'USAGE', 'MODELS', 'SAVED', 'WEIGHT', 'GIT', 'TIPS', 'HISTORY']
+const DEFAULT_ORDER = ['MAIN', 'BOARD', 'GATE', 'ARCHITECT', 'TURN', 'LOG', 'USAGE', 'MODELS', 'SAVED', 'WEIGHT', 'GIT', 'TIPS', 'HISTORY']
+// the live sections: a connector runs between two of these that sit one above the other
+const LINKED = new Set(['GATE', 'ARCHITECT', 'TURN'])
 
-// the saved order, healed: unknown ids dropped, new ids appended, so an old layout never hides a section
+// the saved order, healed: unknown ids dropped, and a new id set right after the one it follows by default, so an
+// old layout never hides a section nor sends a new one to the bottom
 function fullOrder(saved: string[] | null): string[] {
-  const kept = (saved ?? []).filter(id => DEFAULT_ORDER.includes(id))
-  return [...kept, ...DEFAULT_ORDER.filter(id => !kept.includes(id))]
+  const out = (saved ?? []).filter(id => DEFAULT_ORDER.includes(id))
+  DEFAULT_ORDER.forEach((id, i) => {
+    if (!out.includes(id)) out.splice(i ? out.indexOf(DEFAULT_ORDER[i - 1]!) + 1 : 0, 0, id)
+  })
+  return out
 }
 
 // savings are kept per day, so the section shows today only; a new day starts from zero
@@ -565,11 +548,9 @@ async function load($: any) {
   const stats = ((await $.store.get(`deck.effortStats.${statsDay}`).catch(() => undefined)) as Record<string, L.EffortStat> | undefined) ?? {}
   await update($, effortStatsA, () => stats)
   const key = await boardKeys($)
-  // a chat the deck itself moved to (fresh chat) keeps the board it came with; any other new chat starts empty
-  const carried = boardCarry
+  // a chat the deck itself moved to (fresh chat) keeps the to-do list it came with; any other new chat starts empty
+  const tasks = ((await $.store.get(key.tasks)) as Task[] | undefined) ?? boardCarry ?? []
   boardCarry = null
-  const tasks = ((await $.store.get(key.tasks)) as Task[] | undefined) ?? carried?.tasks ?? []
-  const goal = ((await $.store.get(key.goal)) as string | undefined) ?? carried?.goal ?? ''
   try {
     // boards of chats not opened for a while are dropped, so the store does not grow for ever
     const now = await $.clock.now()
@@ -578,15 +559,13 @@ async function load($: any) {
       if (now - at < BOARD_DAYS * 86_400_000) continue
       delete seen[id]
       await $.store.delete(`deck.tasks.${id}`)
+      // written by builds that had a planner
       await $.store.delete(`deck.goal.${id}`)
     }
     await $.store.set('deck.sessions', seen)
   } catch {
     /* tidying is a convenience */
   }
-  // questions are never carried into a new session: they would cling to the pane and ask what was answered
-  const pending = null as Pending | null
-  await $.store.set('deck.pending', null).catch(() => undefined)
   const savings = { ...L.ZERO_SAVINGS, ...((await $.store.get(await savingsKey($))) as Partial<Savings> | undefined) }
   const usage = ((await $.store.get(await todayKey($))) as Record<string, number> | undefined) ?? {}
   const order = ((await $.store.get('deck.order')) as string[] | null | undefined) ?? null
@@ -595,8 +574,6 @@ async function load($: any) {
   await update($, histA, () => hist)
   // a task that was running when the session ended goes back to the queue
   await update($, tasksA, () => tasks.map(t => (t.status === 'doing' ? { ...t, status: 'todo' as const } : t)))
-  await update($, goalA, () => goal)
-  await update($, pendingA, () => pending)
   await update($, savingsA, () => savings)
   await update($, usageA, () => usage)
 }
@@ -722,9 +699,8 @@ async function writeProgress($: any) {
   const date = L.dayKey(now)
   await $.fs.write(
     `${DIR}/progress-${date}.md`,
-    L.progressMarkdown(await read($, goalA), await read($, tasksA), date),
+    L.progressMarkdown(await read($, tasksA), date),
   )
-  await syncSpin($)
 }
 
 async function rulesText($: any): Promise<string> {
@@ -738,79 +714,7 @@ async function rulesText($: any): Promise<string> {
   return L.DEFAULT_RULES
 }
 
-// ------------------------------------------------------------ spinner
-function startSpin($: any) {
-  // reduced motion: the bots hold still, so no frame timer runs at all
-  if (spin || opt('reducedMotion', 0) > 0) return
-  spin = $.clock.every(350, () => void update($, frameA, (n: number) => n + 1))
-}
-function stopSpin() {
-  spin?.cancel()
-  spin = null
-}
-// the frame clock runs only while a card is Doing: a board of Todo cards alone has nothing to animate
-async function syncSpin($: any) {
-  if ((await read($, tasksA)).some(t => t.status === 'doing')) startSpin($)
-  else if (!isRunning) stopSpin()
-}
-
-// ------------------------------------------------------------ planning
-async function projectName($: any): Promise<string> {
-  try {
-    const root = String(await $.session.root())
-    return root.split('/').filter(Boolean).pop() ?? root
-  } catch {
-    return 'unknown'
-  }
-}
-
-/** A plan's steps as the board shows them: the review step for a risky plan, then the smoke test for one that changes code. */
-const planSteps = (plan: Plan) => L.withSmokeTask(L.withReviewTask(plan.tasks, plan, opt('freshReview', 1) > 0), plan.code, isUnity && plan.csharp === true)
-
-/**
- * The person's rules, memory and instruction files for the planner, read fresh so a line saved a minute ago counts,
- * and the names of the agent's MCP servers, so the planner does not rule out a tool the agent has.
- */
-async function plannerKnown($: any): Promise<{ known: string; tools: string[] }> {
-  const files = [
-    { label: 'Command Deck rules', text: await rulesText($) },
-    { label: 'Command Deck project memory', text: await readFile($, memoryFile()) },
-    { label: 'Command Deck conventions', text: await readFile($, `${DIR}/conventions.md`) },
-  ]
-  let tools: string[] = []
-  try {
-    // the files the chat itself was given (CLAUDE.md, rules, the auto-memory index), by the engine's own list
-    const u = await $.session.usage({ breakdown: 'summary' })
-    for (const f of u?.context?.breakdown?.memoryFiles ?? []) files.push({ label: `${f.type}: ${String(f.path).split('/').pop()}`, text: await readFile($, String(f.path)) })
-    tools = [...new Set<string>((u?.context?.breakdown?.mcpTools ?? []).map((t: any) => String(t.serverName)))]
-  } catch {
-    /* the deck's own files still go */
-  }
-  return { known: L.plannerKnown(files), tools }
-}
-
-async function analyze($: any, ask: string, answers: string[], questions: string[] = [], media = 0): Promise<Plan | null> {
-  const { known, tools } = await plannerKnown($)
-  const open = L.openForPlanner(await read($, tasksA))
-  for (const model of ['haiku', 'sonnet']) {
-    const r = await $.model.complete({
-      model,
-      system: L.PLANNER_SYSTEM,
-      prompt: L.plannerPrompt(ask, answers, questions, recent, media, known, { open, tools }),
-      maxTokens: 1500,
-      effort: model === 'haiku' ? 'medium' : 'low',
-      // the message waits for this call, so a slow planner is cut short and the message goes out unplanned
-      timeoutMs: model === 'haiku' ? 20000 : 30000,
-    })
-    if (r.isAnswered) {
-      await addUsage($, model, { ...r.usage, model })
-      const plan = L.parsePlan(r.text)
-      if (plan) return plan
-    }
-  }
-  return null
-}
-
+// ------------------------------------------------------------ the to-do list follows the work
 /** Makes the board follow the turn's answer: closes the cards it settles, adds the work it says is left. */
 async function judgeBoard($: any, answer: string, open: Task[]): Promise<void> {
   try {
@@ -831,7 +735,6 @@ async function judgeBoard($: any, answer: string, open: Task[]): Promise<void> {
         now,
       ),
     )
-    if (!(await read($, tasksA)).some(t => t.status === 'todo')) isAutoBoard = false
     await save($)
     await writeProgress($)
   } catch (err) {
@@ -872,7 +775,7 @@ async function carryOn($: any, answer: string, closed: string[]) {
   const limits = await read($, limitsA)
   const savePct = opt('saveModePct', 80)
   const max = opt('autoContinueMax', 8)
-  const isBusy = () => run !== mine || isTurnLive || isRunning || isCompacting || agentTask.size > 0
+  const isBusy = () => run !== mine || isTurnLive || isCompacting || liveAgents.size > 0
   let why = L.continueBlock({
     open: open.length,
     sent: mine.sent,
@@ -905,127 +808,6 @@ async function carryOn($: any, answer: string, closed: string[]) {
   await $.prompt.submit({ text: L.wrapUpPrompt(mine.notes, why) }).catch(() => undefined)
 }
 
-const planText = (plan: Plan, tasks: Task[]): string =>
-  [
-    'Prompt ready:',
-    plan.prompt,
-    '',
-    'Tasks:',
-    ...tasks.map(t => `  ${t.id}. [${L.TIER_LABEL[t.tier]}]${t.parallel ? ' ∥' : ''} ${t.title}${t.why ? ` — ${t.why}` : ''}`),
-    '',
-    '∥ = runs in parallel with its neighbours. Run them with /command-deck run. Board: /command-deck.',
-  ].join('\n')
-
-async function runPlan($: any, ask: string, answers: string[]): Promise<string> {
-  const plan = await analyze($, ask, answers)
-  if (!plan) return 'Could not build a plan from that. Say it again with the file or feature named.'
-  if (!plan.isClear) {
-    await update($, answeredA, () => false)
-    await update($, pendingA, () => ({ ask, answers, questions: plan.questions }))
-    await save($)
-    return ['A few questions first (answer with /command-deck-plan <your answers>):', ...plan.questions.map((q, i) => `  ${i + 1}. ${q}`)].join('\n')
-  }
-  const steps = planSteps(plan)
-  const tasks: Task[] = steps.map((t, i) => ({ id: i + 1, title: t.title, tier: t.tier, why: t.why, parallel: t.parallel, status: 'todo', tokens: 0 }))
-  await archive($)
-  await update($, tasksA, () => tasks)
-  await update($, goalA, () => plan.prompt)
-  await update($, pendingA, () => null)
-  await save($)
-  await writeProgress($)
-  return planText(plan, tasks)
-}
-
-// ------------------------------------------------------------ running tasks
-async function waitFor($: any, id: string): Promise<Done> {
-  const early = completions.get(id)
-  if (early) return early
-  return Promise.race([
-    new Promise<Done>(resolve => waiters.set(id, resolve)),
-    $.clock.sleep(20 * 60_000).then(() => ({ answer: 'timed out after 20 minutes', tokens: 0 })),
-  ])
-}
-
-async function runOne($: any, task: Task, done: Task[], goal: string): Promise<boolean> {
-  let result: Done = { answer: '', tokens: 0 }
-  let ok = true
-  try {
-    const spawned = await $.agent.spawn({
-      prompt: L.taskPrompt(goal, task, done),
-      description: task.title.slice(0, 40),
-      model: L.TIER_MODEL[task.tier],
-    })
-    if (spawned.deny || !spawned.agentId) {
-      ok = false
-      result = { answer: spawned.deny ?? 'no agent started', tokens: 0 }
-    } else {
-      result = await waitFor($, spawned.agentId)
-    }
-  } catch (err) {
-    ok = false
-    result = { answer: String((err as Error)?.message ?? err), tokens: 0 }
-  }
-  const end = await $.clock.now()
-  const note = result.answer.split('\n').filter(Boolean).slice(0, 1).join(' ').slice(0, 120)
-  await update($, tasksA, (l: Task[]) =>
-    l.map(t => (t.id === task.id ? { ...t, status: ok ? ('done' as const) : ('failed' as const), tokens: result.tokens, endedAt: end, note } : t)),
-  )
-  await save($)
-  await writeProgress($)
-  return ok
-}
-
-// Runs the board in waves: consecutive tasks the planner marked parallel go out together (up to 4 subagents at
-// once, usually Haiku edits to separate files); everything else runs one at a time, in order.
-async function runAll($: any) {
-  if (isRunning) return
-  isRunning = true
-  startSpin($)
-  try {
-    for (;;) {
-      const all = await read($, tasksA)
-      const wave = L.nextWave(all)
-      if (!wave.length) break
-      const now = await $.clock.now()
-      const ids = new Set(wave.map(t => t.id))
-      await update($, tasksA, (l: Task[]) => l.map(t => (ids.has(t.id) ? { ...t, status: 'doing' as const, startedAt: now } : t)))
-      const done = all.filter(t => t.status === 'done')
-      const goal = await read($, goalA)
-      const results = await Promise.all(wave.map(t => runOne($, t, done, goal)))
-      if (results.some(ok => !ok)) break
-    }
-    await finish($)
-  } finally {
-    isRunning = false
-    stopSpin()
-  }
-}
-
-async function finish($: any) {
-  const now = await $.clock.now()
-  const date = L.dayKey(now)
-  const limits = await read($, limitsA)
-  const body = L.finalLogMarkdown(
-    await read($, goalA),
-    await read($, tasksA),
-    await read($, usageA),
-    await read($, savingsA),
-    limits.usd,
-    date,
-  )
-  const path = `${DIR}/log-${date}.md`
-  let before = ''
-  try {
-    if (await $.fs.exists(path)) before = `${await $.fs.read(path)}\n---\n\n`
-  } catch {
-    /* new file */
-  }
-  await $.fs.write(path, before + body)
-  const tasks = await read($, tasksA)
-  const failed = tasks.filter(t => t.status === 'failed').length
-  $.ui.toast(failed ? `Deck stopped: ${failed} task failed. Log in ${path}` : `Deck finished ${tasks.length} tasks. Log in ${path}`)
-}
-
 // ------------------------------------------------------------ handoff
 /** The live work file a chat keeps during multi-step work (request, checklist, next action); '' when there is none. */
 async function readLiveWork($: any): Promise<string> {
@@ -1051,7 +833,7 @@ async function handoff($: any): Promise<string> {
     /* no memory yet */
   }
   try {
-    const r = await $.model.fork({ prompt: L.handoffAsk(await read($, goalA), await read($, tasksA), L.memoryFacts(memory)) })
+    const r = await $.model.fork({ prompt: L.handoffAsk(await read($, tasksA), L.memoryFacts(memory)) })
     if (r.isAnswered) {
       const split = L.splitFacts(r.text)
       summary = split.note
@@ -1068,7 +850,6 @@ async function handoff($: any): Promise<string> {
     L.handoffMarkdown({
       summary,
       memory,
-      goal: await read($, goalA),
       tasks: await read($, tasksA),
       rules: await rulesText($),
       git: await read($, gitA),
@@ -1140,7 +921,7 @@ function stopWarm($: any, why: string) {
 }
 
 async function warmTick($: any) {
-  if (!warmUntil || isPinging || isTurnLive || isRunning || isCompacting) return
+  if (!warmUntil || isPinging || isTurnLive || isCompacting) return
   const now = await $.clock.now()
   if (now >= warmUntil) return stopWarm($, 'window ended')
   const every = opt('warmPingMin', 50) * 60_000
@@ -1173,10 +954,10 @@ async function fresh($: any, carry?: string): Promise<string> {
   return runClean($, ask)
 }
 
-async function addHistory($: any, title: string, tokens: number) {
+async function addHistory($: any, title: string, tokens: number, tier: Task['tier'] = 'sonnet', status = 'handoff') {
   try {
     const now = await $.clock.now()
-    const entry = { at: now, title, tier: 'sonnet' as const, status: 'handoff', tokens }
+    const entry = { at: now, title, tier, status, tokens }
     const next = [...(await read($, histA)), entry].slice(-200)
     await update($, histA, () => next)
     await $.store.set('deck.history', next)
@@ -1188,7 +969,7 @@ async function addHistory($: any, title: string, tokens: number) {
 
 async function runClean($: any, ask: CleanAsk): Promise<string> {
   try {
-    boardCarry = { tasks: await read($, tasksA), goal: await read($, goalA) }
+    boardCarry = await read($, tasksA)
     await $.command.run({ command: 'clear', args: '' })
     await addSaving('fresh', ask.shed, $)
     deferServers = new Set()
@@ -1208,14 +989,13 @@ async function runClean($: any, ask: CleanAsk): Promise<string> {
   }
 }
 
-let isAutoBoard = false
-// Every subagent has its own card (the one its description names, else a new one), Doing while it runs and done when
-// it returns. The main agent's first tool call guesses a card into Doing only for that turn. Only proof closes a main
-// card: the model's own task list, or a `Done:` line in its reply. So Doing means work is live right now.
+// A subagent whose description names an open to-do works that to-do: Doing while it runs, done when it returns. Any
+// other to-do is closed only by proof: the model's own task list, a `Done:` line in its reply, or the board judge.
 const agentTask = new Map<string, number>()
+// subagents running now: the deck sends nothing of its own while one works
+const liveAgents = new Set<string>()
 // what each running subagent's first request billed: its setup, taken off the routing saving when it ends
 const agentSetup = new Map<string, number>()
-let mainTask: number | null = null
 // the model's own task ids (TaskCreate / TaskUpdate) and the card title each one stands for
 const modelTasks = new Map<string, string>()
 
@@ -1224,157 +1004,42 @@ const tierOf = (model?: string): Task['tier'] | null => {
   return m.includes('haiku') ? 'haiku' : m.includes('sonnet') ? 'sonnet' : m.includes('opus') ? 'opus' : null
 }
 
-async function beginTask($: any, tier: Task['tier'] | null, hints: string[] = []): Promise<{ id: number; matched: boolean } | null> {
-  let picked: { id: number; matched: boolean } | null = null
-  const now = await $.clock.now()
-  await update($, tasksA, (l: Task[]) => {
-    const p = L.pickCard(l, tier, hints)
-    if (!p) return l
-    picked = p
-    return l.map(x => (x.id === p.id ? { ...x, status: 'doing' as const, startedAt: now } : x))
-  })
-  return picked
-}
-
 async function endTask($: any, id: number) {
   const now = await $.clock.now()
   await update($, tasksA, (l: Task[]) => l.map(t => (t.id === id && t.status === 'doing' ? { ...t, status: 'done' as const, endedAt: now } : t)))
 }
-let lastQuestions = ''
-// the last few turns, fed to the planner so it never asks again what the chat already settled
+// the last few turns, read with a new message to say how hard it must be thought about
 const recent: string[] = []
-function remember(role: string, text: string | undefined, max = opt('plannerChatChars', 500)) {
+function remember(role: string, text: string | undefined, max = 500) {
   const t = String(text ?? '').replace(/\s+/g, ' ').trim()
   if (!t) return
   recent.push(`${role}: ${L.clip(t, max)}`)
-  while (recent.length > Math.max(0, opt('plannerChatMessages', 8))) recent.shift()
+  while (recent.length > 5) recent.shift()
 }
 const HUMAN = new Set(['composer', 'bridge', 'sdk'])
 
-async function sendAnswers($: any) {
-  const pending = await read($, pendingA)
-  if (!pending) return
-  const draft = await read($, draftA)
-  const lines = pending.questions.map((q, i) => {
-    const d = draft[String(i)]
-    const parts = [d?.choice, [d?.text, d?.typing].filter(Boolean).join(' ').trim()].filter(Boolean)
-    return `${i + 1}. ${q} ${parts.length ? parts.join(' - ') : '(no answer)'}`
-  })
-  await update($, draftA, () => ({}))
-  await update($, answeredA, () => true)
-  fromPanel = true
-  await $.prompt.submit({ text: lines.join('\n') })
-}
-
-async function dismissQuestions($: any) {
-  await update($, draftA, () => ({}))
-  await update($, pendingA, () => null)
-  await save($)
-}
-
-async function skipQuestions($: any) {
-  await update($, draftA, () => ({}))
-  await update($, answeredA, () => true)
-  fromPanel = true
-  await $.prompt.submit({ text: 'go' })
-}
-
-// Every typed message passes here. A cheap Haiku pass decides: ask first (the message is
-// held back and the questions shown), plan (a short plan rides along as context the person never sees), or
-// nothing worth adding (the message goes through untouched). Short messages and slash commands skip it.
-async function autoPlan($: any, e: any): Promise<string | 'drop' | null> {
-  const isPanel = fromPanel
-  fromPanel = false
-  if (!isPanel && !HUMAN.has(String(e.origin?.kind))) return null
+// Every typed message passes here: it is kept for the next one's reading, and one cheap word from Haiku says how hard
+// the main model must think about it. Short follow-ups keep the level of the work they continue.
+async function readAsk($: any, e: any) {
+  if (!HUMAN.has(String(e.origin?.kind))) return
   const text = String(e.text ?? '').trim()
-  const pending = await read($, pendingA)
   // a slash command is its own work: it runs at the session's level, not the level of the request before it
   if (text.startsWith('/')) {
     turnEffort = undefined
-    return null
+    return
   }
   namedLevel = L.namedEffort(text)
   if (L.CAVEMAN_OFF.test(text)) isCavemanOff = true
-  if (pending && L.GO_WORDS.test(text)) {
-    await update($, pendingA, () => null)
-    return `The person skipped the questions; go ahead with the original request: ${pending.ask}`
-  }
-  // a short follow-up ("yes", "go on") continues the work, so it keeps that work's effort level
-  if (!pending && text.length < 30) {
-    remember('User', text)
-    return null
-  }
-  // a plain question is answered in chat: no plan would be attached, so the planner call and its wait are skipped
-  if (!pending && L.isPlainQuestion(text)) {
-    turnEffort = undefined
-    remember('User', text)
-    return null
-  }
-  // planner off (the default): the agent has the whole chat, its tools and the images, so it plans its own work and
-  // the board follows its task list and the judge; a brief written from a few clipped lines only got in its way
-  if (opt('planner', 0) <= 0) {
-    if (pending) await update($, pendingA, () => null)
-    remember('User', text)
-    turnEffort = undefined
-    if (opt('autoEffort', 1) > 0) {
-      const r = await $.model.complete({ model: 'haiku', system: L.EFFORT_SYSTEM, prompt: L.effortPrompt(text, recent), maxTokens: 10, effort: 'low', timeoutMs: 8000 })
-      if (r.isAnswered) {
-        await addUsage($, 'haiku', { ...r.usage, model: 'haiku' })
-        turnEffort = L.parseEffort(r.text)
-      }
-    }
-    return null
-  }
-  const ask = pending ? pending.ask : text
-  const answers = pending ? [...pending.answers, text] : []
-  const media = Array.isArray(e.attachments) ? e.attachments.length : 0
-  const plan = await analyze($, ask, answers, pending ? pending.questions : [], media)
-  turnEffort = plan?.effort
-  if (!plan) {
-    await update($, pendingA, () => null)
-    await save($)
-    remember('User', text)
-    return null
-  }
-  if (L.mayAsk(plan, Boolean(pending), media)) {
-    await update($, answeredA, () => false)
-    await update($, pendingA, () => ({ ask, answers, questions: plan.questions.slice(0, 2) }))
-    await save($)
-    remember('User', text)
-    lastQuestions = ['Command Deck needs a detail first. Reply, or "go" to skip:', ...plan.questions.slice(0, 2).map((q, i) => `${i + 1}. ${q}`)].join('\n')
-    $.ui.toast(plan.questions[0] ? `Command Deck asks: ${plan.questions[0]}` : 'Command Deck needs details')
-    return 'drop'
-  }
   remember('User', text)
-  await update($, pendingA, () => null)
-  if (!L.isWorthAttaching(plan)) {
-    await save($)
-    return pending ? `Answers to the earlier questions are in this message. Original request: ${pending.ask}` : null
-  }
-  const steps = planSteps(plan)
-  const first = L.planReviewSteps(plan, opt('planReview', 1) > 0)
-  const tasks: Task[] = [...first, ...steps].map((t, i) => ({ id: i + 1, title: t.title, tier: t.tier, why: t.why, parallel: t.parallel, status: 'todo', tokens: 0 }))
-  await archive($)
-  await update($, tasksA, () => tasks)
-  await update($, goalA, () => plan.prompt)
-  agentTask.clear()
-  mainTask = null
-  isAutoBoard = true
-  await save($)
-  await writeProgress($)
-  const extra = pending ? `\nOriginal request: ${pending.ask}\nThe message above answers the questions that were asked.` : ''
-  try {
-    const logPath = `${DIR}/rules-log.md`
-    const prev = (await $.fs.exists(logPath)) ? String(await $.fs.read(logPath)) : ''
-    const picks = G.pickForPlan(plan).map(p => `step ${p.step} [${p.tier}]: ${p.sections.length ? `core+${p.sections.join(',')}` : 'core'}`)
-    const logLine = `${new Date(await $.clock.now()).toISOString()} ${picks.join('; ')}`
-    await $.fs.write(logPath, prev + (prev && !prev.endsWith('\n') ? '\n' : '') + logLine + '\n')
-  } catch {
-    /* logging is best effort */
-  }
-  // Unity projects only, and only when a step writes C# (planContext checks that); the main chat then has the rules
-  if (isUnity && plan.csharp !== false) rulesSent.add('main|unity')
-  return L.planContext(plan, { unity: isUnity, unityVersion, first, added: steps.slice(plan.tasks.length) }) + extra
+  // a short follow-up ("yes", "go on") continues the work, so it keeps that work's effort level
+  if (text.length < 30) return
+  turnEffort = undefined
+  // a plain question is answered in chat at the session's own level
+  if (L.isPlainQuestion(text) || opt('autoEffort', 1) <= 0) return
+  const r = await $.model.complete({ model: 'haiku', system: L.EFFORT_SYSTEM, prompt: L.effortPrompt(text, recent), maxTokens: 10, effort: 'low', timeoutMs: 8000 })
+  if (!r.isAnswered) return
+  await addUsage($, 'haiku', { ...r.usage, model: 'haiku' })
+  turnEffort = L.parseEffort(r.text)
 }
 
 // Learn more: a pane of its own with an explanation written for the tip. The text lives in session state only:
@@ -1405,8 +1070,7 @@ export const register: Register = (on, options) => {
   cfg = (options ?? {}) as Record<string, unknown>;
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'command-deck', description: 'Command Deck: board, usage, git. Subcommands: run, fresh, handoff, compact, done N, clear', argumentHint: '[run|fresh|handoff|compact|done N|clear]' })
-    await $.command.register({ name: 'command-deck-plan', description: 'Sharpen a request, ask what is unclear, split it into tasks per model', argumentHint: '<what you want done>' })
+    await $.command.register({ name: 'command-deck', description: 'Command Deck: live agents, to-dos, usage, git. Subcommands: fresh, handoff, compact, done N, clear', argumentHint: '[fresh|handoff|compact|done N|clear]' })
     await load($)
     // autoStart (setting, default on): every new chat opens the deck pane
     if (opt('autoStart', 1) > 0) void $.ui.open({ id: PANE, title: 'Command Deck' })
@@ -1423,23 +1087,6 @@ export const register: Register = (on, options) => {
   })
 
   // ------------------------------------------------------------ commands
-  on('command.run', { command: 'command-deck-plan' }, async ($, e) => {
-    const text = e.args.trim()
-    if (!text) {
-      const pending = await read($, pendingA)
-      return { text: pending ? ['Waiting for answers:', ...pending.questions.map((q, i) => `  ${i + 1}. ${q}`)].join('\n') : 'Usage: /command-deck-plan <what you want done>' }
-    }
-    const pending = await read($, pendingA)
-    try {
-      if (pending && !text.toLowerCase().startsWith('new ')) {
-        return { text: await runPlan($, pending.ask, [...pending.answers, text]) }
-      }
-      return { text: await runPlan($, text.replace(/^new\s+/i, ''), []) }
-    } catch (err) {
-      return { text: `Planning failed: ${String((err as Error)?.message ?? err)}` }
-    }
-  })
-
   on('command.run', { command: 'command-deck' }, async ($, e) => {
     const [sub = '', ...rest] = e.args.trim().split(/\s+/)
     switch (sub.toLowerCase()) {
@@ -1449,13 +1096,6 @@ export const register: Register = (on, options) => {
         await refreshGit($)
         await refreshUsage($)
         return { text: 'Command Deck opened.' }
-      case 'run': {
-        if (isRunning) return { text: 'Already running.' }
-        const todo = (await read($, tasksA)).filter(t => t.status === 'todo').length
-        if (!todo) return { text: 'No open tasks. Use /command-deck-plan first.' }
-        void runAll($)
-        return { text: `Running ${todo} tasks, each on its own model. Watch /command-deck.` }
-      }
       case 'handoff':
         return { text: await handoff($) }
       case 'fresh':
@@ -1517,12 +1157,11 @@ export const register: Register = (on, options) => {
       case 'clear':
         await archive($)
         await update($, tasksA, () => [])
-        await update($, goalA, () => '')
-        await update($, pendingA, () => null)
         await save($)
+        await resetLive($)
         return { text: 'Board cleared.' }
       default:
-        return { text: 'Subcommands: verify [command], conventions, warm [on|off], tools [on|off], run, fresh (handoff + new chat), handoff, compact, done N, clear. Also /command-deck-plan <ask>.' }
+        return { text: 'Subcommands: verify [command], conventions, warm [on|off], tools [on|off], fresh (handoff + new chat), handoff, compact, done N, clear.' }
     }
   })
 
@@ -1567,7 +1206,7 @@ export const register: Register = (on, options) => {
       recentAsks.push(L.clip(e.text.trim(), 1500))
       if (recentAsks.length > 6) recentAsks.shift()
     }
-    const isBusy = isTurnLive || isRunning || isCompacting || agentTask.size > 0
+    const isBusy = isTurnLive || isCompacting || liveAgents.size > 0
     const media = Array.isArray(e.attachments) ? e.attachments.length : 0
     if (L.freshGate({ isDue: isFreshDue, isHuman: HUMAN.has(String(e.origin?.kind)), text: e.text, isBusy, media })) {
       const carry = e.text
@@ -1606,15 +1245,10 @@ export const register: Register = (on, options) => {
         /* classification is a nudge only */
       }
     }
-    let planned: string | 'drop' | null = null
     // a named level belongs to the message that named it
     namedLevel = undefined
-    try {
-      planned = await autoPlan($, e)
-    } catch {
-      planned = null
-    }
-    if (planned === 'drop') return { drop: lastQuestions || 'Command Deck needs more details first. Reply with them, or "go" to skip.' }
+    // a slow or failed reading only leaves the request at the session's own level
+    await readAsk($, e).catch(() => undefined)
     isTurnLive = true
     graftUsedTurn = false
     graftNudgedTurn = false
@@ -1630,7 +1264,7 @@ export const register: Register = (on, options) => {
       }
     }
     if (!e.text.startsWith('/')) await decideTools($, e.text).catch(() => undefined)
-    const added = [...(planned ? [planned] : [])]
+    const added: string[] = []
     if (HUMAN.has(String(e.origin?.kind)) && !e.text.startsWith('/')) {
       // a typed message is a new request: the failure it has not seen rides along, and the send count starts over
       verifySends = 0
@@ -1648,7 +1282,7 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // Effort routing: the main loop's requests go out at the level the planner picked for this request. Subagents keep
+  // Effort routing: the main loop's requests go out at the level picked for this request. Subagents keep
   // their own level (lowering it cost answers in the effortless benchmark). A model that re-bills the conversation on
   // a level change is found on the first changed request and left alone from then on.
   on('turn.step', async function* ($, e, next) {
@@ -1678,8 +1312,18 @@ export const register: Register = (on, options) => {
       level = undefined
       isJudged = false
     }
-    const r = yield* next(level ? { ...e, effort: level } : e)
     const agent = (e as { agentId?: string }).agentId
+    // the live view: the main loop's request is timed to its first piece of answer, a subagent's step lands on its card
+    await safe($, agent ? agentStepStarted($, agent) : mainStepStarted($, e.model, String(level ?? e.effort ?? '')))
+    const sentAt = await $.clock.now()
+    let firstAt: number | null = null
+    const stream = next(level ? { ...e, effort: level } : e)
+    for await (const piece of stream) {
+      if (!agent && firstAt === null && piece.kind !== 'engine' && piece.kind !== 'stop') firstAt = await $.clock.now()
+      yield piece
+    }
+    const r = await stream.result
+    await safe($, agent ? agentStepEnded($, agent, e.model, r) : mainStepEnded($, sentAt, firstAt, Boolean(r?.usage)))
     if (agent && r?.usage && !agentSetup.has(agent)) agentSetup.set(agent, L.setupBilled(r.usage))
     const trust = L.nextTrust(effortTrust[family], isJudged ? L.effortVerdict(r?.usage) : undefined)
     if (trust !== effortTrust[family]) {
@@ -1691,8 +1335,7 @@ export const register: Register = (on, options) => {
   })
 
   on('agent.spawn', async ($, e, next) => {
-    const nextTodo = isAutoBoard ? (await read($, tasksA)).find(t => t.status === 'todo') : undefined
-    const wantsHaiku = !e.model && (String(e.subagentType) === 'Explore' || (nextTodo?.tier === 'haiku' && String(e.subagentType) !== 'Plan'))
+    const wantsHaiku = !e.model && String(e.subagentType) === 'Explore'
     // a fork or a teammate carries its own context and a workflow agent its script's prompt: those are left as written
     // and a resumed agent's prompt is the message it is woken with, empty meaning none
     const spawn = e as typeof e & { isTeammate?: true; workflow?: unknown; resume?: unknown }
@@ -1706,20 +1349,21 @@ export const register: Register = (on, options) => {
     const input = { ...e, ...(wantsHaiku ? { model: 'haiku' } : {}), ...(unity || suffix ? { prompt: `${e.prompt}${unity}${suffix}` } : {}) }
     const res = (await next(input)) as { model?: string; agentId?: string; deny?: unknown }
     if (unity && res?.agentId) rulesSent.add(`${res.agentId}|unity`)
-    if (!isRunning && !res?.deny && res?.agentId) {
-      const ask = e as { description?: unknown; prompt?: unknown }
-      const tier = tierOf(res?.model ?? (input as { model?: string }).model) ?? 'sonnet'
+    await safe($, spawned($, e, res as { deny?: unknown; agentId?: string; model?: string }))
+    if (!res?.deny && res?.agentId) {
+      liveAgents.add(res.agentId)
       const now = await $.clock.now()
-      let id = 0
+      let id: number | null = null
       await update($, tasksA, (l: Task[]) => {
-        const made = L.agentCard(l, [String(ask.description ?? ''), String(ask.prompt ?? '')], tier, now)
-        id = made.id
-        return made.tasks
+        const named = L.agentCard(l, [String(e.description ?? ''), String(e.prompt ?? '')], now)
+        id = named.id
+        return named.tasks
       })
-      agentTask.set(res.agentId, id)
-      startSpin($)
-      await save($)
-      await writeProgress($)
+      if (id !== null) {
+        agentTask.set(res.agentId, id)
+        await save($)
+        await writeProgress($)
+      }
     }
     return res as never
   })
@@ -1743,7 +1387,10 @@ export const register: Register = (on, options) => {
     const board = (await read($, tasksA)).filter(t => t.status === 'todo' || t.status === 'doing').map(t => t.title).join('; ')
     const keep = `Keep word for word: the goal, every rule and correction the person gave, decisions already made, and the open tasks${board ? ` (${board})` : ''}.`
     const out = await next(e.instructions ? e : { ...e, instructions: keep })
-    if (!out.skip && e.trigger !== 'precompute') for (const key of [...rulesSent]) if (key.startsWith('main|')) rulesSent.delete(key)
+    if (!out.skip && e.trigger !== 'precompute') {
+      for (const key of [...rulesSent]) if (key.startsWith('main|')) rulesSent.delete(key)
+      await safe($, compacted($, e.trigger))
+    }
     return out
   })
 
@@ -1767,10 +1414,12 @@ export const register: Register = (on, options) => {
     const agent = String((e as { agentId?: string }).agentId ?? 'main')
     const path = String(args.file_path ?? args.notebook_path ?? '')
     const ext = L.isFileEdit(tool) ? L.extOf(path) : ''
+    // the live view sees every outcome, the deck's own refusals included
+    const seen = <R,>(out: R): Promise<R> => safe($, callEnded($, e, out as { deny?: unknown; isError?: boolean })).then(() => out)
     // the project's own guards: a command a rule names is refused with the rule's reason
     if (tool === 'Bash') {
       const guard = L.guardFor(guards, args.command)
-      if (guard) return { deny: L.guardDeny(guard) } as never
+      if (guard) return seen({ deny: L.guardDeny(guard) } as never)
     }
     // Unity: a script is never edited while the editor plays. "Not playing" is trusted for a few seconds; "playing" never
     if (ext === 'cs' && isUnity && opt('unityPlayGuard', 1) > 0) {
@@ -1778,13 +1427,9 @@ export const register: Register = (on, options) => {
       if (now - playClearAt > 15_000) {
         // an editor that does not answer in time is not held to be playing: the edit goes through
         const state = await askUnity($, { tool: L.UNITY_STATE_TOOL }, 4000)
-        if (state !== null && L.unityIsPlaying(state)) return { deny: L.UNITY_PLAY_DENY } as never
+        if (state !== null && L.unityIsPlaying(state)) return seen({ deny: L.UNITY_PLAY_DENY } as never)
         if (state !== null) playClearAt = now
       }
-    }
-    if (isAutoBoard && !isRunning && !(e as { agentId?: string }).agentId && mainTask === null && agentTask.size === 0 && tool !== 'Agent') {
-      mainTask = (await beginTask($, null))?.id ?? null
-      if (mainTask !== null) startSpin($)
     }
     // The board follows the model's own task list: TodoWrite sends the whole list with statuses, TaskCreate one new task,
     // TaskUpdate a status change. New titles become cards, and a card moves forward when its task starts or is completed.
@@ -1801,8 +1446,6 @@ export const register: Register = (on, options) => {
             ...add.map((title, i) => ({ id: Math.max(0, ...l.map(x => x.id)) + i + 1, title, tier: 'sonnet' as const, why: 'Found while working', parallel: false, status: 'todo' as const, tokens: 0 })),
           ])
         }
-        // the model's own list now says what is in progress, so the turn's guessed card is no longer a guess
-        mainTask = null
         if (tool === 'TodoWrite') {
           await update($, tasksA, (l: Task[]) => L.syncTodos(l, listed, now))
         } else if (tool === 'TaskUpdate') {
@@ -1823,7 +1466,9 @@ export const register: Register = (on, options) => {
       markUse($, L.useKey('mcp', srv))
     }
     if (tool === 'Skill') markUse($, L.useKey('skill', args.skill))
-    const res = await next(e)
+    // tool.check runs inside the call and carries no loop id: the call's own says whose check it is
+    callBegan(e.tool_use_id, (e as { agentId?: string }).agentId)
+    const res = await next(e).finally(() => callOver(e.tool_use_id))
     if (created) {
       // Claude Code numbers its tasks 1, 2, 3 in creation order, and says so in the result
       const made = res as { task?: { id?: unknown }; result?: { task?: { id?: unknown } } }
@@ -1877,12 +1522,15 @@ export const register: Register = (on, options) => {
       /* counting and notes never break a tool call */
     }
     // a refusal carries no notes: its own text is what the model reads
-    return notes.length && !got.deny ? ({ ...res, context: [...(got.context ?? []), ...notes] } as typeof res) : res
+    return seen(notes.length && !got.deny ? ({ ...res, context: [...(got.context ?? []), ...notes] } as typeof res) : res)
   })
 
   on('turn.complete', async ($, e, next) => {
     const out = await next(e)
     const usage = e.usage
+    // before the live view closes the card: an agent that matched no to-do is still kept in the history
+    const ended = e.agentId ? (await getCards($).catch(() => [])).find(c => c.id === e.agentId) : undefined
+    await safe($, completed($, e))
     if (!e.agentId) {
       isTurnLive = false
       // the turn changed files and ended with an answer: the project's check runs in the background
@@ -1915,30 +1563,21 @@ export const register: Register = (on, options) => {
     }
     if (e.agentId) {
       agentSetup.delete(e.agentId)
-      const done: Done = { answer: e.answer ?? '', tokens: usage ? L.billed(usage) : 0 }
-      completions.set(e.agentId, done)
-      waiters.get(e.agentId)?.(done)
-      waiters.delete(e.agentId)
+      liveAgents.delete(e.agentId)
       const card = agentTask.get(e.agentId)
       if (card !== undefined) {
         agentTask.delete(e.agentId)
         await endTask($, card)
-        if (!isRunning && !(await read($, tasksA)).some(t => t.status === 'doing')) stopSpin()
         await writeProgress($)
+      } else if (ended) {
+        await addHistory($, F.cardTitle(ended), usage ? L.billed(usage) : 0, tierOf(usage?.model ?? ended.model) ?? 'sonnet', e.reason === 'answer' ? 'done' : 'failed')
       }
-    } else if (!isRunning) {
-      // a turn ending proves nothing finished: only `Done:` lines close cards; the turn's guessed card goes back to
-      // todo, so the board never shows work in progress that nothing is doing
+    } else {
+      // a turn ending proves nothing finished: only `Done:` lines, the model's own task list and the judge close to-dos
       const now = await $.clock.now()
       const marks = L.boardMarks((e as { answer?: string }).answer)
-      const guess = mainTask
-      mainTask = null
-      await update($, tasksA, (l: Task[]) =>
-        L.applyMarks(l, marks, now).map(t => (t.id === guess && t.status === 'doing' && ![...agentTask.values()].includes(t.id) ? L.setCard(t, 'todo', now) : t)),
-      )
+      await update($, tasksA, (l: Task[]) => L.applyMarks(l, marks, now))
       const left = await read($, tasksA)
-      if (!left.some(t => t.status === 'doing')) stopSpin()
-      if (!left.some(t => t.status === 'todo')) isAutoBoard = false
       await writeProgress($)
       const open = left.filter(t => t.status === 'todo')
       // in the background: the answer is already on screen, and a slow or failed call only leaves the cards as they were
@@ -1987,27 +1626,74 @@ export const register: Register = (on, options) => {
     return out
   })
 
+  // ------------------------------------------------------------ the live view's own events (watch only)
+  on('turn.start', async ($, e, next) => {
+    await safe($, turnStarted($, e))
+    return next(e)
+  })
+
+  on('tool.check', async ($, e, next) => {
+    const verdict = await next(e)
+    await safe($, checked($, e, verdict.decision))
+    return verdict
+  })
+
+  // only response rows carry a server tool's use and result
+  on('session.append', { door: 'response' }, async ($, e, next) => {
+    await safe($, appended($, e as never))
+    return next(e)
+  })
+
+  on('agent.offer', async ($, e, next) => {
+    const out = await next(e)
+    await safe($, offered($, e.agent))
+    return out
+  })
+
+  on('classic.UserPromptSubmit', async ($, e, next) => {
+    await safe($, noteMode($, e.permission_mode))
+    return next(e)
+  })
+
+  // a /clear ends the conversation and starts no new session: the live view starts over with it
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear') {
+      liveAgents.clear()
+      await safe($, resetLive($))
+    }
+    return next(e)
+  })
+
+  // after a surface module (the moving connector, a ticking clock) faults on a surface, it is drawn there as plain text
+  const faulted = new Set<string>()
+  on('ui.fault', async ($, e, next) => {
+    const key = F.faultKey(e.surface, e.module)
+    if (e.requestId === PANE && !faulted.has(key)) {
+      faulted.add(key)
+      $.ui.log(`[command-deck] ${e.module} faulted on ${e.surface} (${e.phase}: ${e.reason}); drawing it without animation`)
+      $.ui.invalidate('ui.render')
+    }
+    return next(e)
+  })
+  // asked once per load: an engine before 2.1.299 refuses Text's `mono`
+  let monoRead: Promise<boolean> | null = null
+
   // ------------------------------------------------------------ the pane
   // Layout rule: nothing is counted in characters. Columns are Boxes with a width, bars are Boxes with a background
   // (the engine draws its own Progress that way), and text wraps or truncates in the room the layout gives it. So the
   // pane holds at any width and in a proportional font, where a row of block characters did not.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
-    const [tasks, usage, savings, git, limits, frame, tip, goal, pending, draft, mins, savedOrder, hist, answered, rtk, isArranging, effort, verify, effortStats, hint, weight] = await Promise.all([
+    const [tasks, usage, savings, git, limits, tip, mins, savedOrder, hist, rtk, isArranging, effort, verify, effortStats, hint, weight] = await Promise.all([
       read($, tasksA),
       read($, usageA),
       read($, savingsA),
       read($, gitA),
       read($, limitsA),
-      read($, frameA),
       read($, tipA),
-      read($, goalA),
-      read($, pendingA),
-      read($, draftA),
       read($, minA),
       read($, orderA),
       read($, histA).catch(() => [] as Hist[]),
-      read($, answeredA),
       read($, rtkA),
       read($, arrangeA),
       read($, effortA),
@@ -2016,14 +1702,14 @@ export const register: Register = (on, options) => {
       read($, hintA),
       read($, weightA),
     ])
-    const Input = ($.ui.resolve(e) as any).Input as ((p: Record<string, unknown>) => any) | undefined
     const now = await $.clock.now()
     const props = e.props as { bodyColumns?: number; placement?: string }
     // a hint only: what to leave out when the pane is narrow, and how many cells a bar gets; no width is computed from it
     const cols = Number(props?.bodyColumns) || 60
     const isNarrow = cols < 44
     const isTerminal = e.surface === 'terminal'
-    const isStill = opt('reducedMotion', 0) > 0
+    // the live sections sit inside a frame and its padding: 4 cells narrower than the pane
+    const live = await drawLive($, e, { room: cols - 4, isStill: opt('reducedMotion', 0) > 0, faulted, mono: await (monoRead ??= readMono($)) })
     // one label column for every row, so values line up down the whole pane
     const LBL = 10
 
@@ -2167,16 +1853,7 @@ export const register: Register = (on, options) => {
     const progressBar = (
       <Box key="board-bar" gap={1}>
         <Box width={0} flexGrow={1} overflow="hidden">
-          {slices.map(x =>
-            cellRow(
-              `slice-${x.card}`,
-              x.status === 'doing'
-                ? // the running stretch shimmers: a lit part sweeps across it, one cell per frame
-                  L.shimmerMask(x.cells, frame, isStill).map(lit => ({ color: inkOf(x.card, x.status), isDim: !lit }))
-                : Array.from({ length: x.cells }, () => ({ color: inkOf(x.card, x.status) })),
-              x.cells,
-            ),
-          )}
+          {slices.map(x => cellRow(`slice-${x.card}`, Array.from({ length: x.cells }, () => ({ color: inkOf(x.card, x.status), isDim: x.status === 'doing' })), x.cells))}
         </Box>
         <Box flexShrink={0}>
           <Text bold color={L.gradientAt(progress.ratio)}>
@@ -2185,32 +1862,17 @@ export const register: Register = (on, options) => {
         </Box>
       </Box>
     )
-    const botOf = (t: Task) => {
-      const bot = L.workingBot(t.tier, frame, isStill)
-      return (
-        <Text bold>
-          <Text color={L.TIER_COLOR[t.tier]}>{bot.face}</Text>
-          <Text color={bot.sparkColor}>{bot.spark}</Text>{' '}
-        </Text>
-      )
-    }
-
     // ---------------- minimized: the small form shows what reads at a glance, and no buttons (clicks may not reach it)
     if (props?.placement === 'widget') {
-      const live = tasks.find(t => t.status === 'doing')
       return (
         <Box flexDirection="column" paddingX={1}>
           <Text bold color="cyan" wrap="truncate-end">
             ◆ DECK
+            <Text bold={false}>{`  ${live.headline}`}</Text>
             {tasks.length ? <Text dimColor>{`  ${progress.done}/${progress.total} done`}</Text> : null}
           </Text>
           {tasks.length ? progressBar : null}
-          {live ? (
-            <Text wrap="truncate-end">
-              {botOf(live)}
-              {live.title}
-            </Text>
-          ) : null}
+          {live.mini}
           {glance}
         </Box>
       )
@@ -2340,120 +2002,57 @@ export const register: Register = (on, options) => {
       'MODELS',
     )
 
-    // ---------------- board
-    // the running card's marker blinks; reducedMotion holds it lit (the bar's running stretch has its own shimmer)
-    const isLit = isStill || frame % 2 === 0
+    // ---------------- board: the live agents, then the to-do list as one slim row a card, each in its own colour
     const mins2 = (t: Task) => (t.startedAt ? Math.max(0, Math.round(((t.endedAt ?? now) - t.startedAt) / 60_000)) : 0)
-    const card = (t: Task) => {
-      const tierColor = L.TIER_COLOR[t.tier]
-      const icon = t.status === 'done' ? '✔' : t.status === 'failed' ? '✖' : t.status === 'skipped' ? '–' : '○'
-      const iconColor = t.status === 'done' ? 'green' : t.status === 'failed' ? 'red' : 'gray'
+    const todoRow = (t: Task) => {
+      const mark = t.status === 'done' ? '✓' : t.status === 'failed' ? '✗' : t.status === 'skipped' ? '–' : t.status === 'doing' ? '◐' : '□'
       const took = t.status === 'doing' && mins2(t) > 0 ? `${mins2(t)}m` : t.status === 'done' && t.tokens > 0 ? L.compact(t.tokens) : ''
       return (
-        <Text key={`card-${t.id}`} wrap="wrap">
-          <Text color={inkOf(tasks.indexOf(t), t.status)} dimColor={t.status === 'todo' || (t.status === 'doing' && !isLit)}>
-            {t.status === 'todo' ? '□' : '■'}{' '}
-          </Text>
-          {t.status === 'doing' ? (
-            botOf(t)
-          ) : (
-            <Text color={iconColor} bold>
-              {icon}{' '}
+        <Box key={`todo-${t.id}`} columnGap={1}>
+          <Box flexShrink={0}>
+            <Text color={inkOf(tasks.indexOf(t), t.status)} dimColor={t.status === 'todo'} bold>
+              {mark}
             </Text>
-          )}
-          <Text color={tierColor} bold>
-            [{L.TIER_LABEL[t.tier]}]{' '}
-          </Text>
-          <Text dimColor={t.status === 'done' || t.status === 'skipped'}>{t.title}</Text>
-          {took ? <Text dimColor>{`  ${took}`}</Text> : null}
-        </Text>
+          </Box>
+          <Box width={0} flexGrow={1} overflow="hidden">
+            <Text dimColor={t.status === 'done' || t.status === 'skipped'} bold={t.status === 'doing'} wrap="truncate-end">
+              {t.title}
+            </Text>
+          </Box>
+          {took ? (
+            <Box flexShrink={0}>
+              <Text dimColor>{took}</Text>
+            </Box>
+          ) : null}
+        </Box>
       )
     }
-    // a lane with no cards is left out; lanes sit side by side while there is room and stack when there is not
-    const DONE_SHOWN = 6
-    const lane = (title: string, color: string, list: Task[], cap = list.length) =>
-      list.length === 0 ? null : (
-        <Box key={`lane-${title}`} flexDirection="column" flexGrow={1} minWidth={isNarrow ? undefined : 26}>
-          <Text bold color={color}>
-            ▍{title} <Text dimColor>{list.length}</Text>
-          </Text>
-          {list.slice(-cap).map(card)}
-          {list.length > cap ? <Text dimColor>{`  … ${list.length - cap} earlier`}</Text> : null}
-        </Box>
-      )
-    const todo = tasks.filter(t => t.status === 'todo')
-    const doing = tasks.filter(t => t.status === 'doing')
-    const done = tasks.filter(t => t.status === 'done' || t.status === 'failed' || t.status === 'skipped')
-    const boardWin = win(
-      '▦',
-      'BOARD',
-      'yellow',
-      <Box flexDirection="column">
+    // open work first, then what closed last; older closed rows are counted, not listed
+    const DONE_SHOWN = 4
+    const open = tasks.filter(t => t.status === 'doing' || t.status === 'todo').sort((x, y) => Number(y.status === 'doing') - Number(x.status === 'doing'))
+    const closed = tasks.filter(t => t.status === 'done' || t.status === 'failed' || t.status === 'skipped')
+    const todoList = tasks.length ? (
+      <Box key="todos" flexDirection="column">
+        <Text bold wrap="truncate-end">
+          to-do <Text dimColor>{`· ${progress.done}/${progress.total} done`}</Text>
+        </Text>
         {progressBar}
-        <Box flexWrap="wrap" columnGap={2}>
-          {lane('DOING', 'cyan', doing)}
-          {lane('TODO', 'yellow', todo)}
-          {lane('DONE', 'green', done, DONE_SHOWN)}
-        </Box>
-      </Box>,
-      `${done.length}/${tasks.length} done`,
-      'BOARD',
-    )
+        {open.map(todoRow)}
+        {closed.length > DONE_SHOWN ? <Text dimColor>{`… ${closed.length - DONE_SHOWN} earlier`}</Text> : null}
+        {closed.slice(-DONE_SHOWN).map(todoRow)}
+      </Box>
+    ) : null
+    const boardWin =
+      live.agents || todoList
+        ? win('▦', 'BOARD', 'yellow', [live.agents?.body ?? null, todoList], [live.agents?.note, tasks.length ? `${progress.done}/${progress.total} done` : ''].filter(Boolean).join(' · '), 'BOARD')
+        : null
 
-    // ---------------- questions: replaces the board until they are answered
-    const setDraft = (i: number, patch: Partial<Draft>) =>
-      update($, draftA, (d: Record<string, Draft>) => ({ ...d, [String(i)]: { text: '', ...d[String(i)], ...patch } }))
-    const questionsWin = pending && !answered
-      ? win(
-          '?',
-          'BETTER PROMPT',
-          'cyan',
-          <Box flexDirection="column">
-            {pending.questions.map((q, i) => {
-              const d = draft[String(i)]
-              return (
-                <Box key={`q${i}`} flexDirection="column">
-                  <Text bold wrap="wrap">
-                    {i + 1}. {q}
-                  </Text>
-                  <Box gap={1} flexWrap="wrap">
-                    {CHOICES.map(c => (
-                      <Button
-                        key={`q${i}-${c}`}
-                        label={d?.choice === c ? `● ${c}` : `○ ${c}`}
-                        onPress={() => void setDraft(i, { choice: d?.choice === c ? undefined : c })}
-                      />
-                    ))}
-                  </Box>
-                  {Input ? (
-                    <Input
-                      key={`q${i}-text-${d?.rev ?? 0}`}
-                      label=""
-                      placeholder="type your own answer, Enter adds it…"
-                      value={d?.typing ?? ''}
-                      submitLabel="add"
-                      onInput={(v: string) => void setDraft(i, { typing: v })}
-                      onSubmit={(v: string) => void setDraft(i, { text: [d?.text, v.trim()].filter(Boolean).join(' '), typing: '', rev: (d?.rev ?? 0) + 1 })}
-                    />
-                  ) : null}
-                  {d?.text || d?.typing ? (
-                    <Text wrap="wrap" dimColor>
-                      {[d?.text, d?.typing].filter(Boolean).join(' ')}
-                    </Text>
-                  ) : null}
-                </Box>
-              )
-            })}
-            <Box gap={1} flexWrap="wrap">
-              <Button key="q-send" label="Send answers →" onPress={() => void sendAnswers($)} />
-              <Button key="q-skip" label="Skip questions" onPress={() => void skipQuestions($)} />
-              <Button key="q-dismiss" label="Dismiss" onPress={() => void dismissQuestions($)} />
-            </Box>
-          </Box>,
-          'answer, then the board returns',
-          'BOARD',
-        )
-      : null
+    // ---------------- the live sections: the main loop, the permission gate, the reviewer, the turn and the session log
+    const mainWin = win('◈', 'MAIN', 'cyan', live.main.body, live.main.note, 'MAIN')
+    const gateWin = live.gate ? win('▣', 'GATE', 'green', live.gate.body, live.gate.note, 'GATE') : null
+    const architectWin = live.architect ? win('◆', 'REVIEWER', 'magenta', live.architect.body, live.architect.note, 'ARCHITECT') : null
+    const turnWin = live.turn ? win('◐', 'TURN', 'cyan', live.turn.body, live.turn.note, 'TURN') : null
+    const logWin = win('≡', 'SESSION LOG', 'gray', live.log.body, live.log.note, 'LOG')
 
     // ---------------- git: one fact per line
     const dirty = git?.dirty ?? []
@@ -2568,63 +2167,6 @@ export const register: Register = (on, options) => {
       `≈ $${savedDollars.toFixed(2)} est.`,
       'SAVED',
     )
-
-    // ---------------- plan brief: the generated goal text, full and wrapped
-    const BRIEF_COLORS: Record<string, string> = { Brief: 'cyan', Goal: 'cyan', Constraints: 'yellow', Behaviour: 'magenta', Behavior: 'magenta', 'Definition of done': 'green', Verification: 'blue', Done: 'green' }
-    const briefParts = (text: string): { label: string; body: string }[] => {
-      const re = /(?:^|\s)(Brief|Goal|Constraints|Behaviou?r|Definition of done|Verification|Done|Context|Notes?|Scope):\s/g
-      const found: { label: string; at: number; end: number }[] = []
-      for (let m = re.exec(text); m; m = re.exec(text)) found.push({ label: m[1] ?? '', at: m.index, end: m.index + m[0].length })
-      if (!found.length) return [{ label: '', body: text.trim() }]
-      const out = found.map((f, i) => ({ label: f.label, body: text.slice(f.end, found[i + 1]?.at ?? text.length).trim() }))
-      const lead = text.slice(0, found[0]?.at ?? 0).trim()
-      return lead ? [{ label: '', body: lead }, ...out] : out
-    }
-    const sentences = (body: string): string[] => body.split(/(?<=[.!?])\s+(?=[A-Z0-9])/).map(x => x.trim()).filter(Boolean)
-    const goalWin = goal
-      ? win(
-          '✎',
-          'PLAN BRIEF',
-          'cyan',
-          <Box flexDirection="column">
-            {goal
-              .split('\n')
-              .filter(l => l.trim())
-              .flatMap(briefParts)
-              .map(part => {
-                const color = BRIEF_COLORS[part.label] ?? 'white'
-                const items = sentences(part.body)
-                const bullet = items.length > 1
-                return (
-                  <Box key={`b-${part.label}-${part.body.slice(0, 12)}`} flexDirection="column" marginBottom={1}>
-                    {part.label ? (
-                      <Text bold color={color}>
-                        ▍{part.label.toUpperCase()}
-                      </Text>
-                    ) : null}
-                    {items.map((item, ii) => (
-                      <Box key={`it-${ii}`}>
-                        <Box width={4} flexShrink={0}>
-                          <Text dimColor>{bullet ? '  • ' : '    '}</Text>
-                        </Box>
-                        <Box flexGrow={1} flexShrink={1}>
-                          <Text wrap="wrap">{item}</Text>
-                        </Box>
-                      </Box>
-                    ))}
-                  </Box>
-                )
-              })}
-            {L.doneWhen(goal) ? (
-              <Box>
-                <Button key="goal-set" label="⟳ Work until done" onPress={() => void runGoal($, L.doneWhen(goal))} />
-              </Box>
-            ) : null}
-          </Box>,
-          undefined,
-          'BRIEF',
-        )
-      : null
 
     // ---------------- dead weight: what this chat started without, and what sits idle; a press changes the next chat
     const { book } = weight
@@ -2745,13 +2287,17 @@ export const register: Register = (on, options) => {
 
     // visible must be filled before the buttons are pressed, not before they are built: handlers read it later
     const parts: Record<string, any> = {
-      BOARD: questionsWin ?? (tasks.length ? boardWin : null),
+      MAIN: mainWin,
+      BOARD: boardWin,
+      GATE: gateWin,
+      ARCHITECT: architectWin,
+      TURN: turnWin,
+      LOG: logWin,
       USAGE: usageWin,
       MODELS: modelsWin,
       SAVED: savingsWin,
       GIT: gitWin,
       TIPS: tipWin,
-      BRIEF: goalWin,
       HISTORY: histWin,
       WEIGHT: weightWin,
     }
@@ -2760,12 +2306,8 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column">
         {header}
-        {tasks.length || pending ? null : (
-          <Text dimColor wrap="wrap">
-            {' '}Board is empty. Type what you want done: the deck plans it and fills the board.
-          </Text>
-        )}
-        {visible.map(id => parts[id])}
+        {/* a connector above a live section that follows another: packets run along it while that flow is live */}
+        {visible.flatMap((id, i) => [LINKED.has(id) && i > 0 && (LINKED.has(visible[i - 1]!) || visible[i - 1] === 'MAIN') ? live.link(id) : null, parts[id]])}
       </Box>
     )
   })

@@ -3,12 +3,12 @@
   "owner": {
     "name": "mohaimin"
   },
-  "description": "Command Deck: model routing planner, kanban board and clean-code rules for Claude Code.",
+  "description": "Command Deck: a live view of agents, permission checks and the session, effort routing and clean-code rules for Claude Code.",
   "plugins": [
     {
       "name": "command-deck",
       "source": "./",
-      "description": "Plan with the right model and effort per task, verify gate, kanban board, usage and git panel, caveman mode, handoff and project memory."
+      "description": "A live view of the main model, its subagents, every permission check and the session log, with effort routing, a verify gate, to-dos, usage and git panels, caveman mode, handoff and project memory."
     }
   ]
 }

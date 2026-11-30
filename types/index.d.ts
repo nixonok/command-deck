@@ -14,19 +14,6 @@ export type Task = {
   parallel?: boolean
 }
 
-export type Plan = {
-  isClear: boolean
-  questions: string[]
-  prompt: string
-  /** false when no step changes code (release notes, research): such a plan gets no smoke test card */
-  code?: boolean
-  /** true when a step writes or edits a C# file; the Unity rules ride only in that case */
-  csharp?: boolean
-  /** how hard the main model must think for the whole request; sent with the turn's requests when effort routing is on */
-  effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-  tasks: { title: string; tier: Tier; why: string; parallel: boolean }[]
-}
-
 export type GitInfo = {
   branch: string
   upstream: string
@@ -70,28 +57,109 @@ export type Limits = {
 
 export type Learn = { tip: string; text: string; isLoading: boolean; isSaved: boolean }
 
-/** An answer being written: `text` is what was added with Enter, `typing` the line in the field, `rev` remounts the field after each add. */
-export type Draft = { choice?: string; text: string; typing?: string; rev?: number }
-
 export type Hist = { at: number; title: string; tier: Tier; status: string; tokens: number }
 
-export type Pending = { ask: string; answers: string[]; questions: string[] }
+// ---------------------------------------------------------------- the live side (ported from Flightdeck, MIT)
+export type Moment = 'before a plan' | 'error repeats' | 'before done'
+
+export type Bucket = 'file' | 'shell' | 'other'
+
+/** rule: settings allowed it. ask: put to the decider, outcome pending. cleared: asked, then ran. deny: refused. */
+export type Verdict = 'rule' | 'ask' | 'cleared' | 'deny'
+
+export type Main = {
+  model: string
+  effort: string
+  mode: string
+  steps: number
+  isRunning: boolean
+  /** The main loop's last answered request: time to its first piece of response. Null until one is measured. */
+  speed?: { ttftMs: number } | null
+  /** Compactions of the main conversation in this chat. */
+  compactions: number
+}
+
+export type Consult = { id: string; at: number; endAt: number | null; moment: Moment; via: string }
+
+export type Architect = { consults: Consult[]; ids: string[]; seen: string[]; lastAdvice: string }
+
+export type Check = {
+  id: string
+  tool: string
+  bucket: Bucket
+  verdict: Verdict
+  inSubagent: boolean
+  detail: string
+  at: number
+}
+
+export type Tally = { rule: number; ask: number; cleared: number; deny: number }
+
+export type Gate = { recent: Check[]; totals: Record<Bucket, Tally> }
+
+export type ToolNote = { tool: string; text: string; isError: boolean }
+
+export type AgentCard = {
+  id: string
+  type: string
+  model: string
+  description: string
+  status: string
+  spawnedAt: number
+  endedAt: number | null
+  /** The agent's context now: input + cache read + cache write of its latest step. */
+  ctx: number
+  /** Output tokens summed over its steps. */
+  out: number
+  steps: number
+  lastStop: string | null
+  tools: ToolNote[]
+  answer: string
+}
+
+/** A model loop whose id matches no card: a workflow agent, a compaction or a memory fork. */
+export type Loop = { id: string; steps: number; firstAt: number; lastAt: number; isDone: boolean }
+
+export type LogLine = {
+  at: number
+  who: string
+  text: string
+  agentId: string | null
+  kind: 'info' | 'error' | 'consult' | 'done'
+}
+
+export type Turn = {
+  edits: number
+  errorStreak: number
+  errors: number
+  isReviewing: boolean
+  startedAt: number
+  costAtStart: number | null
+}
+
+export type Receipt = {
+  durationMs: number
+  agents: number
+  edits: number
+  errors: number
+  costDelta: number | null
+  reason: string
+}
+
+export type View = { expanded: string | null; gateOpen: Bucket | null }
+
+export type Roster = { architectTypes: string[] }
 
 declare module 'claude-code' {
   interface PluginState {
     'command-deck': {
       tasks: Task[]
-      goal: string
-      pending: Pending | null
       usage: Record<string, number>
       savings: Savings
       git: GitInfo | null
       limits: Limits
-      frame: number
       tip: number
       learn: Learn | null
-      draft: Record<string, Draft>
-      answered: boolean
       min: Record<string, boolean>
       order: string[] | null
       history: Hist[]
@@ -105,6 +173,16 @@ declare module 'claude-code' {
         book: { since: number; last: Record<string, number>; cost: Record<string, { name: string; tokens: number }>; off: string[]; keep: string[]; auto?: boolean }
         pruned: string[]
       }
+      main: Main
+      architect: Architect
+      gate: Gate
+      agents: AgentCard[]
+      loops: Loop[]
+      log: LogLine[]
+      turn: Turn
+      receipt: Receipt | null
+      view: View
+      roster: Roster
     }
   }
 }

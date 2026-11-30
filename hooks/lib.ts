@@ -1,150 +1,11 @@
 // Pure logic of Command Deck: no engine calls, so every function here is unit-testable.
 
-import { finalPass, guidelineExtras, unityRules } from './guidelines'
-import type { CtxPart, GitInfo, Plan, Savings, Status, Task, Tier } from '../types'
-
-export const TIER_MODEL: Record<Tier, string> = {
-  haiku: 'haiku',
-  sonnet: 'sonnet',
-  opus: 'opus',
-}
+import type { CtxPart, GitInfo, Savings, Status, Task, Tier } from '../types'
 
 export const TIER_LABEL: Record<Tier, string> = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus' }
 export const TIER_COLOR: Record<Tier, string> = { haiku: 'green', sonnet: 'cyan', opus: 'magenta' }
 
 // ---------------------------------------------------------------- routing
-
-const OPUS_WORDS =
-  /\b(architect|architecture|design (a|the) (system|schema)|root cause|race condition|deadlock|security|vulnerab|migrat|rewrite|across (the )?(whole|entire)|algorithm|concurren|performance regression|ambiguous|trade-?off)\b/i
-const HAIKU_WORDS =
-  /\b(rename|typo|spelling|comment|docstring|format|lint|bump|version|add (a )?log|remove (the )?log|change (the )?text|label|copy|translate|move file|delete file|gitignore|readme|changelog|constant|one[- ]line|trivial|simple)\b/i
-
-/** Fallback when the planner gives no tier: short and mechanical goes to Haiku, risky and open-ended to Opus. */
-export function tierOf(title: string): Tier {
-  if (OPUS_WORDS.test(title)) return 'opus'
-  if (HAIKU_WORDS.test(title) && title.length < 140) return 'haiku'
-  return 'sonnet'
-}
-
-export function asTier(value: unknown, title: string): Tier {
-  const v = String(value ?? '').toLowerCase()
-  return v === 'haiku' || v === 'sonnet' || v === 'opus' ? v : tierOf(title)
-}
-
-export const PLANNER_SYSTEM = `You turn a developer's rough request into a precise brief and a task list.
-Return ONLY one JSON object, no prose, no code fence:
-{"isClear":boolean,"questions":string[],"prompt":string,"code":boolean,"csharp":boolean,"effort":"low"|"medium"|"high"|"xhigh","tasks":[{"title":string,"tier":"haiku"|"sonnet"|"opus","why":string,"parallel":boolean}]}
-Rules:
-- A question (why, what, how, which is best, explain, compare, advice) is answered in chat, never built: code=false and exactly one task, "Answer in chat" on sonnet. Do not turn a question into build steps.
-- Code pasted into the message with no file named ("fix this function", "what is wrong here"), and a request for one small piece of code to be given in the reply ("write a function that..."), are answered in chat too: code=false and exactly one task, "Answer in chat" on sonnet. There is no file to edit, so there are no steps, no test step and nothing to delegate.
-- A request that points back at the chat ("fix it", "do that", "the fixes above", "fix the X") means the work the last Assistant message proposed or named; plan exactly that. If the cut chat lines do not show what it means, keep the person's own words in "prompt" and plan one sonnet step; never invent a different task.
-- Default to isClear=true. Read "Recent conversation" and "Questions already asked and the answers" first: they are the person's own words and count as answers, even short ones like "yes", "both" or "all three" (they answer the question just before them). Never ask again anything already answered or implied there.
-- isClear=false only when one missing fact would change the work (target file, behaviour, scope, platform) and no sensible default exists. Then give at most 2 short, concrete questions and leave tasks empty. When the request is clear enough, skip questions and state any assumption inside "prompt".
-- Never ask what the project files, git history or the conversation can answer. A thing you cannot open yourself (a web page behind a login) is not a question: the agent doing the work can open it, so plan the step.
-- You cannot see what the agent can do, and it can do much: a browser signed in as the person, other AI sites (ChatGPT, Gemini), an editor bridge; "Tools the agent has" names its servers. Never write that the agent cannot do, reach or contact something, never assume a limit, and never swap what was asked for a weaker thing (a brief for the person to paste, a note). When the message says to ask or use a named tool, site or service, plan exactly that step ("Ask ChatGPT for the redesign").
-- Cover every ask in the message. Count them: each gets a step, or for a question a line in "prompt" saying to answer it. Never call an ask out of scope, and never fold two different asks into one. Add no work the message did not ask for: "ask about a design" is the asking, not building what comes back.
-- "Open cards" are unfinished steps of earlier requests. A new message adds to that work unless it cancels or replaces it: keep every open card the new message does not settle or cancel, word for word, as tasks after the new steps, and say in "prompt" that the earlier work still stands. Never drop unfinished work without a word, and never ask whether to keep it: keeping is the default.
-- "Known about this person and project" holds their rules, tools and habits. Plan with them and never ask what they answer. A tool or site they say the person uses (a signed-in browser, an image or design tool, an editor bridge) is there to use: never write that it cannot be used, and never plan around it.
-- Work is in the project folder named in the request (code, editor tooling, or a Claude mod); do not assume a web app, browser or database unless the request says so.
-- prompt: the request rewritten for an AI coding agent: goal, constraints, files or areas, definition of done, how to verify. Caveman style: short blunt sentences, no filler or articles, but keep every file name, number and rule exact so the task is clear at a glance. Under 140 words.
-- tasks: 1-8 small steps in execution order. Pick the cheapest tier that will still be right:
-  haiku  = precise, mechanical, one place: rename, text change, config value, comment, log line, simple fix with the exact spot named.
-  sonnet = normal feature or bug work: several files, some planning, tests, UI wiring.
-  opus   = hard reasoning only: architecture, subtle bugs with unknown cause, concurrency, security, large refactors.
-- A bug fix in a project that has tests gets a step just before it, on the same tier: "Write failing test for <the bug>". No such step for a text, config or layout change.
-- "title": terse caveman-style wording, short plain words, no filler or articles, under 9 words (for example "Fix null check in HideBannerAds", not "Fix the null reference check that happens in the HideBannerAds method").
-- "why" is 6 words or fewer.
-- code=true when any step changes code, tests, scenes, assets or build config; false when the work is only writing, research or an answer in chat.
-- csharp=true only when a step writes or edits a C# (.cs) file; false for every other kind of work, even inside a game project.
-- effort: how hard the main model must think for the whole request, judged by scope, not topic. low = an answer or a pick that needs no tools and no planning. medium = one known place, cause known. high = several files, an unknown cause, or a review of much code. xhigh = architecture, concurrency, security, a migration, or a retry after a failed attempt. A "yes" or "option B" that starts a build is judged as that build.
-- parallel=true only when the task edits different files from the tasks next to it and needs nothing they produce; those run at the same time. Split mechanical edits per file so they can run in parallel on Haiku.`
-
-export function plannerPrompt(
-  ask: string,
-  answers: string[],
-  questions: string[] = [],
-  recent: string[] = [],
-  media = 0,
-  known = '',
-  more: { open?: string[]; tools?: string[] } = {},
-): string {
-  const chat = recent.length ? `\n\nRecent conversation (oldest first):\n${recent.map(r => `- ${r}`).join('\n')}` : ''
-  const qa = questions.length
-    ? `\n\nQuestions already asked and the answers (the answers below were sent in order, each one after the questions):\n${questions.map((q, i) => `- Q${i + 1}: ${q}`).join('\n')}\n${answers.map(a => `- Answer: ${a}`).join('\n')}`
-    : answers.length
-      ? `\n\nAnswers already given:\n${answers.map(a => `- ${a}`).join('\n')}`
-      : ''
-  const seen = media > 0
-    ? `\n\nThe person attached ${media} image(s) or file(s) you cannot see; the agent doing the work sees them. Assume they show whatever the request points at (layout, text, the wanted result): never ask about them or about anything they could answer.`
-    : ''
-  const notes = known.trim() ? `\n\nKnown about this person and project (their own rules, memory and instruction files):\n${known.trim()}` : ''
-  const open = more.open?.length ? `\n\nOpen cards (unfinished steps of earlier requests):\n${more.open.map(t => `- ${t}`).join('\n')}` : ''
-  const tools = more.tools?.length ? `\n\nTools the agent has (MCP servers): ${more.tools.join(', ')}` : ''
-  return `Request:\n${ask}${seen}${chat}${qa}${open}${tools}${notes}`
-}
-
-/**
- * What the planner is told about the person and project. The planner is a separate cheap call that sees none of the
- * chat's instruction files, so without this it plans against what the person has already said they use.
- * Contract: empty files are left out, each is cut to `each` characters and the whole to `max`.
- */
-export function plannerKnown(files: { label: string; text: string }[], each = 9000, max = 14000): string {
-  const parts = files.filter(f => f.text.trim()).map(f => `[${f.label}]\n${clip(f.text.trim(), each)}`)
-  return clip(parts.join('\n\n'), max)
-}
-
-/**
- * Whether the planner's questions may hold the message back. Never with attachments: a held message loses its
- * images (a plugin's own prompt cannot carry them), so the agent would never see them. One round at most.
- */
-export function mayAsk(plan: Plan, isPending: boolean, media: number): boolean {
-  return !plan.isClear && !isPending && media === 0 && plan.questions.length > 0
-}
-
-export function parsePlan(raw: string): Plan | null {
-  const start = raw.indexOf('{')
-  const end = raw.lastIndexOf('}')
-  if (start < 0 || end <= start) return null
-  let data: any
-  try {
-    data = JSON.parse(raw.slice(start, end + 1))
-  } catch {
-    return null
-  }
-  const questions = Array.isArray(data.questions) ? data.questions.map(String).filter(Boolean).slice(0, 4) : []
-  const tasks = Array.isArray(data.tasks)
-    ? data.tasks
-        .map((t: any) => {
-          const title = String(t?.title ?? '').trim()
-          return { title, tier: asTier(t?.tier, title), why: String(t?.why ?? '').trim(), parallel: t?.parallel === true }
-        })
-        .filter((t: { title: string }) => t.title)
-        .slice(0, 8)
-    : []
-  const isClear = data.isClear !== false && questions.length === 0 && tasks.length > 0
-  return { isClear, questions, prompt: String(data.prompt ?? '').trim(), code: data.code !== false, csharp: typeof data.csharp === 'boolean' ? data.csharp : undefined, effort: asEffort(data.effort), tasks }
-}
-
-export function taskPrompt(goalPrompt: string, task: Task, done: Task[]): string {
-  const before = done.length
-    ? `\nAlready done:\n${done.map(t => `- ${t.title}${t.note ? ` (${t.note})` : ''}`).join('\n')}`
-    : ''
-  return `Overall goal:\n${goalPrompt}\n${before}\n\nYour task now: ${task.title}\nDo only this task. Keep the change minimal and match the surrounding code. Finish with a 2-line summary: what changed, what to check.`
-}
-
-/** The next group to run: a run of consecutive parallel tasks (up to `max`), else the single next task. */
-export function nextWave(tasks: Task[], max = 4): Task[] {
-  const todo = tasks.filter(t => t.status === 'todo')
-  const first = todo[0]
-  if (!first) return []
-  if (!first.parallel) return [first]
-  const wave: Task[] = []
-  for (const t of todo) {
-    if (!t.parallel || wave.length >= max) break
-    wave.push(t)
-  }
-  return wave
-}
 
 // ---------------------------------------------------------------- usage and bars
 
@@ -224,22 +85,6 @@ export function barCells(fills: { pct: number; color: string }[], n: number): (s
   return out
 }
 
-// one little bot per model tier so a glance tells who is working: Haiku hums, Sonnet sparkles, Opus powers up. Each blinks
-// now and then; its sparkle cycles the rainbow. Every face is five cells, so the card title never jitters. Only glyphs
-// of narrow East Asian width: ambiguous ones (• ° ◎ ♪ ☆ ★) draw two cells in some terminals and shift the title.
-const BOTS: Record<string, { faces: string[]; sparks: string[] }> = {
-  haiku: { faces: ['(ᵔᴗᵔ)', '(ᵔᴗᵔ)', '(ᵔᴗᵔ)', '(-ᴗ-)', '(ᵔᴗᵔ)', '(ᵔᴗᵔ)', '(oᴗo)', '(ᵔᴗᵔ)'], sparks: ['♫', '~', '♫', '~', '♫', '~', '♫', '~'] },
-  sonnet: { faces: ['[◕ᴗ◕]', '[◕ᴗ◕]', '[◕ᴗ◕]', '[◕ᴗ◕]', '[-ᴗ-]', '[◕ᴗ◕]', '[◕▿◕]', '[◕ᴗ◕]'], sparks: ['✧', '✦', '✶', '✦', '✧', '✦', '✶', '✦'] },
-  opus: { faces: ['<◉ᗜ◉>', '<◉ᗜ◉>', '<◉_◉>', '<◉ᗜ◉>', '<-ᗜ->', '<◉ᗜ◉>', '<◕ᗜ◕>', '<◉ᗜ◉>'], sparks: ['✺', '✹', '✸', '✷', '✺', '✹', '✸', '✷'] },
-}
-const RAINBOW = ['magenta', 'red', 'yellow', 'green', 'cyan', 'blue']
-/** The bot for a Doing card at this frame; `still` (the reducedMotion option) holds the first frame. */
-export function workingBot(tier: string, frame: number, still = false): { face: string; spark: string; sparkColor: string } {
-  const f = still ? 0 : Math.abs(frame)
-  const bot = BOTS[tier] ?? BOTS.sonnet!
-  return { face: bot.faces[f % bot.faces.length]!, spark: bot.sparks[f % bot.sparks.length]!, sparkColor: RAINBOW[f % RAINBOW.length]! }
-}
-
 // ---------------------------------------------------------------- board progress
 
 // one color per card, reused on its row and its stretch of the bar, so a glance links the two
@@ -265,20 +110,6 @@ export function boardSlices(tasks: Task[], cells: number): BoardSlice[] {
   const n = Number.isFinite(cells) ? Math.max(0, Math.floor(cells)) : 0
   const edge = (k: number) => Math.round((k / list.length) * n)
   return list.map((x, k) => ({ card: x.i, status: x.t.status, cells: edge(k + 1) - edge(k) }))
-}
-
-/**
- * Lit cells of a running stretch on this frame. A two-cell highlight sweeps across the stretch, then rests for two
- * frames, so the stretch shimmers instead of blinking. Contract: one boolean per cell, a pure function of
- * (cells, frame). Invariants: the highlight stays inside the stretch; the sweep repeats every cells + 2 frames; an
- * empty stretch has no cells. `still` (reducedMotion) lights every cell and never moves.
- */
-export function shimmerMask(cells: number, frame: number, still = false): boolean[] {
-  const n = Number.isFinite(cells) ? Math.max(0, Math.floor(cells)) : 0
-  if (still) return Array.from({ length: n }, () => true)
-  const period = n + 2
-  const head = ((Math.trunc(frame) % period) + period) % period
-  return Array.from({ length: n }, (_, i) => i === head || i === head - 1)
 }
 
 // red → amber → green, so the percent warms up as cards close
@@ -465,42 +296,6 @@ export function parseGit(branchLine: string, porcelain: string, refs: string): G
 
 // ---------------------------------------------------------------- auto-plan
 
-/** Words that mean "skip the questions, just do it" when the planner asked something. */
-export const GO_WORDS = /^(go|skip|just do it|proceed|continue)\b/i
-
-/** A plan worth attaching: more than one step, or one step meant for another model than the main one. */
-export function isWorthAttaching(plan: Plan): boolean {
-  return plan.tasks.length > 1 || plan.tasks.some(t => t.tier !== 'sonnet')
-}
-
-/**
- * The plan the model reads with the message: steps, how to run them, the step-specific engineering rules and the final
- * pass. The Unity C# rules ride only in a Unity project and only when a step writes C# (an unknown answer keeps them).
- */
-export function planContext(plan: Plan, opts: { unity?: boolean; unityVersion?: string; first?: { title: string; tier: Tier; parallel: boolean }[]; added?: { title: string; tier: Tier; parallel: boolean }[] } = {}): string {
-  const added = opts.added ?? []
-  const first = opts.first ?? []
-  // a step that comes before the plan's own is numbered 0, so the plan's step numbers (the rules below name them) hold
-  const steps = [
-    ...first.map(t => `0. [${TIER_LABEL[t.tier]}] ${t.title}`),
-    ...[...plan.tasks, ...added].map((t, i) => `${i + 1}. [${TIER_LABEL[t.tier]}${t.parallel ? ' ∥' : ''}] ${t.title}`),
-  ]
-  return [
-    // the planner is a cheap call that never sees the agent's tools; a wrong "cannot be done" in a brief was once
-    // followed word for word, so the plan says which side wins
-    'Command Deck plan for this message (the person did not type this; follow it unless it is wrong). Its planner cannot see your tools: where it says a thing cannot be done, or skips an ask, the message wins:',
-    `Brief: ${plan.prompt}`,
-    'Steps:',
-    ...steps,
-    'How to run it: do the steps yourself, a lone [Haiku] step too. Only ∥ Haiku steps that edit different files go to subagents with model "haiku", started together, each given only its title, the exact spot to change and its done condition, no project history; steps on one file run in order, here. Search that would read many files goes to an Explore subagent; long builds and tests run in the background. Check each subagent edit before the next step. Report which steps ran on Haiku, which ran in parallel and any failure. Board: give each subagent its step title word for word as its description; log your own steps with TodoWrite (or TaskCreate/TaskUpdate) under the same titles, or, without those tools, end the reply with `Done: <step title>` for each step verified and `Skip: <step title>` for each step dropped on purpose.',
-    ...(opts.unity && plan.csharp !== false ? [unityRules(plan.tasks.map(t => `${t.title} ${t.why}`).join(' '), opts.unityVersion)] : []),
-    ...(first.some(t => t.title === PLAN_REVIEW_TITLE) ? [PLAN_REVIEW_HOW] : []),
-    ...(added.some(t => t.title === REVIEW_TITLE) ? [REVIEW_HOW] : []),
-    ...[guidelineExtras(plan)].filter(Boolean),
-    ...(plan.tasks.length > 1 ? [finalPass(plan)] : []),
-  ].join('\n')
-}
-
 export const HOUSE_SECTION = `Command Deck is active. Work in this chat: a subagent starts cold and returns only a summary. Use one only for independent jobs run together (Haiku for mechanical edits to different files), reading that would flood this chat (Explore) or a fresh-eyes review. Run long builds, tests and checks in the background; keep replies short. Wait for every subagent before the final answer; never redo its work. Every subagent becomes a board card named by its description, so give each a clear one. New work you plan and work you finish yourself goes on the board through TodoWrite or TaskCreate/TaskUpdate; without those tools, end a reply that changed files with a line "Todo: <title>" for each new task, "Done: <title>" for each task verified done and "Skip: <title>" for each task dropped on purpose, so no card stays in Todo once nothing will work on it.`
 
 // rides only in a repo graft has indexed; fixed for the whole chat, so the cached system prompt never changes
@@ -533,16 +328,14 @@ export const CAVEMAN_OFF = /\b(stop caveman|normal mode)\b/i
 export const CAVEMAN_REMINDER = 'Caveman mode is on for this reply, long reports and summaries included: short blunt sentences, small words, no filler, drop articles. Code and names stay exact.'
 
 // ---------------------------------------------------------------- effort routing
-// The planner's Haiku pass already reads every real request, so it also says how hard the main model must think; the
-// level is sent with the turn's own requests (turn.step). Nothing is added to the prompt and no skill is loaded.
+// One cheap Haiku word says how hard the main model must think about a request; the level is sent with the turn's own
+// requests (turn.step). Nothing is added to the prompt and no skill is loaded.
 
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
 export const asEffort = (v: unknown): Effort | undefined => EFFORTS.find(x => x === String(v ?? '').toLowerCase())
 const rank = (e: Effort): number => EFFORTS.indexOf(e)
 
-/** A level the person named in the message ("effort: low", "max effort"): it is used as named. */
-// With the planner off, the model doing the work plans it; one cheap word still says how hard it must think.
 export const EFFORT_SYSTEM = `You say how hard an AI coding agent must think for a request, judged by scope, not topic. Reply with ONE word and nothing else:
 low = an answer or a pick that needs no tools and no planning.
 medium = one known place, cause known.
@@ -557,6 +350,7 @@ export function parseEffort(raw: unknown): Effort | undefined {
   return m ? asEffort(m[1]!.toLowerCase()) : undefined
 }
 
+/** A level the person named in the message ("effort: low", "max effort"): it is used as named. */
 export function namedEffort(text: string): Effort | undefined {
   const m = /\b(?:effort\s*[:=]?\s*(low|medium|high|xhigh|max)|(low|medium|high|xhigh|max)\s+effort)\b/i.exec(text)
   return m ? asEffort(m[1] ?? m[2]) : undefined
@@ -610,11 +404,11 @@ export function effortVerdict(u: { cache_read_input_tokens?: number; cache_creat
   return read < total * 0.1 ? 'bad' : read > total * 0.5 ? 'ok' : undefined
 }
 
-// ---------------------------------------------------------------- planner gate
+// ---------------------------------------------------------------- effort gate
 const ASKS = /^(why|what|how|which|when|where|who|is|are|was|were|does|do|did)\b/i
 const BUILDS = /\b(fix|add|make|build|implement|change|update|create|remove|delete|write|refactor|rename|move|run|deploy|install|commit|push|can you|could you|would you|please)\b/i
 
-/** A one-line question with no build word: it is answered in chat, so the planner call (and its wait) is skipped. */
+/** A one-line question with no build word: it is answered in chat at the session's own level, so the effort call (and its wait) is skipped. */
 export function isPlainQuestion(text: string): boolean {
   const t = text.trim()
   return t.length < 240 && !t.includes('\n') && t.endsWith('?') && ASKS.test(t) && !BUILDS.test(t)
@@ -661,49 +455,16 @@ export const stamp = (ms: number): string => new Date(ms).toISOString().slice(0,
 
 const box = (s: Status): string => (s === 'done' ? '[x]' : s === 'failed' ? '[!]' : s === 'skipped' ? '[-]' : s === 'doing' ? '[~]' : '[ ]')
 
-export function progressMarkdown(goal: string, tasks: Task[], date: string): string {
+export function progressMarkdown(tasks: Task[], date: string): string {
   const next = tasks.filter(t => t.status === 'todo' || t.status === 'doing')
   return [
     `# Progress ${date}`,
-    '',
-    `Goal: ${goal || '(none set)'}`,
     '',
     '## Tasks',
     ...tasks.map(t => `- ${box(t.status)} ${t.title} — ${TIER_LABEL[t.tier]}${t.note ? ` — ${t.note}` : ''}`),
     '',
     '## Next steps',
     ...(next.length ? next.map(t => `- ${t.title}`) : ['- nothing open']),
-    '',
-  ].join('\n')
-}
-
-export function finalLogMarkdown(
-  goal: string,
-  tasks: Task[],
-  usage: Record<string, number>,
-  savings: Savings,
-  cost: number | undefined,
-  date: string,
-): string {
-  const rows = tasks.map(
-    t =>
-      `| ${box(t.status)} | ${t.title} | ${TIER_LABEL[t.tier]} | ${compact(t.tokens)} | ${t.why || ''} |`,
-  )
-  const mix = shares(usage).map(s => `- ${s.name}: ${s.pct.toFixed(0)}% (${compact(s.tokens)} tokens)`)
-  return [
-    `# Run log ${date}`,
-    '',
-    `Goal: ${goal || '(none)'}`,
-    '',
-    '| Done | Task | Model | Tokens | Why this model |',
-    '| --- | --- | --- | --- | --- |',
-    ...rows,
-    '',
-    '## Model mix today',
-    ...mix,
-    '',
-    `Estimated tokens saved: Graft ${compact(savings.graft)}, Context Optimizer ${compact(savings.optimizer)}, Caveman ${compact(savings.caveman)}, Ponytail ${compact(savings.ponytail)}, Graphify ${compact(savings.graphify)}`,
-    cost === undefined ? '' : `Session cost so far: $${cost.toFixed(2)}`,
     '',
   ].join('\n')
 }
@@ -738,7 +499,6 @@ export function freshGate(a: { isDue: boolean; isHuman: boolean; text: string; i
 }
 
 export function handoffMarkdown(args: {
-  goal: string
   tasks: Task[]
   rules: string
   git: GitInfo | null
@@ -754,15 +514,12 @@ export function handoffMarkdown(args: {
   return [
     `# Handoff ${args.date}`,
     '',
-    "Start of the new chat: read this file, then do only what the person's message asks. Goal and Tasks are the deck's plan and may be stale: never start them on your own, and if they disagree with Where things stand or the Last answer, trust those and ask.",
+    "Start of the new chat: read this file, then do only what the person's message asks. Tasks is the deck's to-do list and may be stale: never start one on your own, and if it disagrees with Where things stand or the Last answer, trust those and ask.",
     '',
     ...(args.summary ? ['## Where things stand', args.summary.trim(), ''] : []),
     ...(args.recentAsks?.length ? ['## The person\'s recent requests (word for word, oldest first)', ...args.recentAsks.map(a => `> ${a.trim().replace(/\n/g, '\n> ')}\n`), ''] : []),
     ...(args.liveWork?.trim() ? ['## Live work file (.claude/deck/now.md, kept by the last chat)', args.liveWork.trim(), ''] : []),
     ...(args.lastAnswer?.trim() ? ['## Last answer (the person read this just before the clear)', args.lastAnswer.trim(), ''] : []),
-    '## Goal',
-    args.goal || '(none set)',
-    '',
     '## Rules',
     args.rules.trim(),
     '',
@@ -786,15 +543,13 @@ export function handoffMarkdown(args: {
 
 export const HANDOFF_ASK = `Write a handoff note for a fresh chat that continues this work. Plain markdown bullets, under 600 words: what was being built and why, decisions made, what is finished, what is half done (file:line where useful), known problems, and the very next step. Name the exact place being worked on (the app area, screen, scene or page, the device size or orientation, the files) so a fresh chat knows where to look without guessing; \"the banner fix\" alone is not enough. If the person gave a multi-step request (go through each item, one by one), list every item and mark which are done, which is in progress and which are untouched. Facts only; no greetings.`
 
-/** The handoff prompt anchored on the current goal and the unfinished board cards, so the note describes this goal
- * (not an older topic from earlier in the chat) and what was mid-way when the chat ended. */
-export function handoffAsk(goal: string, tasks: Pick<Task, 'title' | 'status'>[], known: string[] = []): string {
+/** The handoff prompt anchored on the unfinished to-dos, so the note says what was mid-way when the chat ended. */
+export function handoffAsk(tasks: Pick<Task, 'title' | 'status'>[], known: string[] = []): string {
   const open = tasks.filter(t => t.status !== 'done' && t.status !== 'skipped').map(t => `- ${t.title} (${t.status})`)
   return [
     HANDOFF_ASK,
-    goal ? `Current goal: ${goal}` : '',
     open.length ? `Unfinished board tasks. Say which of these this chat really finished and checked, and which was mid-way:\n${open.join('\n')}` : '',
-    'Lead with where THIS goal stands and the exact next action.',
+    'Lead with where the work stands and the exact next action.',
     `After the note add a section "## Lasting facts": up to 3 bullets that stay true after this task and that a new chat could not read from the code (a command that works, a trap, a decision and its reason). One line each. Write "none" when there is nothing new.${known.length ? ` Already known, do not repeat:\n${known.slice(-40).map(k => `- ${k}`).join('\n')}` : ''}`,
   ]
     .filter(Boolean)
@@ -902,63 +657,9 @@ export const KEEP_SERVERS = ['graft', 'token_optimizer', 'graphify']
 
 export const serverOfTool = (tool: string): string | null => /^mcp__(.+?)__/.exec(tool)?.[1] ?? null
 
-export const SMOKE_TITLE = 'Smoke test run: confirm the whole change works'
-// a Unity plan that writes C# is checked where Unity can check it: its own compiler and its EditMode tests
-export const SMOKE_TITLE_UNITY = 'Smoke test run: Unity compiles clean, EditMode tests pass (Unity MCP)'
-// a plan that changes code ends with a smoke test run, so the board is not done until the work is checked; a plan
-// with no code (release notes, research) gets none, or its card would sit in Todo with nothing to test
-type Step = { title: string; tier: Tier; why: string; parallel: boolean }
-export function withSmokeTask<T extends Step>(tasks: T[], code = true, isUnityCs = false): (T | Step)[] {
-  if (!code || tasks.some(t => /smoke/i.test(t.title))) return tasks
-  return [...tasks, { title: isUnityCs ? SMOKE_TITLE_UNITY : SMOKE_TITLE, tier: 'haiku', why: 'Run the project smoke test and report the result', parallel: false }]
-}
-
 // ------------------------------------------------------------ fresh-eyes review
-export const REVIEW_TITLE = 'Fresh-eyes review: subagent reads only the diff'
-export const REVIEW_HOW = `How to run "${REVIEW_TITLE}": start one subagent with model "sonnet" that gets no history, only the output of \`git diff\` and two lines on what the change is meant to do. Ask it for correctness bugs ranked by severity, each with file:line and a failing case, no style notes. Fix the real ones, say which you rejected and why.`
-const RISKY_WORDS = /\b(secur\w*|auth\w*|token|password|payment|purchase|migrat\w*|delet\w*|concurren\w*|race|encrypt\w*)\b/i
-
-/** A plan worth a second pair of eyes: it changes code and is big (5 steps or more), hard (an Opus step) or touches something costly to get wrong. */
-export function isRiskyPlan(plan: Pick<Plan, 'code' | 'tasks'>): boolean {
-  return plan.code !== false && (plan.tasks.length >= 5 || plan.tasks.some(t => t.tier === 'opus' || RISKY_WORDS.test(t.title)))
-}
-
-/** The plan's steps with the review step added after the work, for a risky plan only; a plan that already has one is left alone. */
-export function withReviewTask<T extends Step>(tasks: T[], plan: Pick<Plan, 'code' | 'tasks'>, isOn = true): (T | Step)[] {
-  if (!isOn || !isRiskyPlan(plan) || tasks.some(t => /review/i.test(t.title))) return tasks
-  return [...tasks, { title: REVIEW_TITLE, tier: 'sonnet', why: 'Catch bugs before the smoke test', parallel: false }]
-}
 
 // ------------------------------------------------------------ plan review
-// A wrong plan costs every step built on it, so a risky plan is read once before any code is written. The reviewer
-// gets the brief and the steps only: it judges the plan, it does not start the work.
-export const PLAN_REVIEW_TITLE = 'Plan review: subagent reads the plan before any code'
-
-/**
- * The unfinished cards a new plan must know of, so a new message adds to earlier work instead of wiping it.
- * Contract: open cards only, never the steps the deck adds to every plan by itself, at most `max`.
- */
-export function openForPlanner(tasks: Task[], max = 8): string[] {
-  const own = [SMOKE_TITLE, SMOKE_TITLE_UNITY, REVIEW_TITLE, PLAN_REVIEW_TITLE]
-  return tasks.filter(t => (t.status === 'todo' || t.status === 'doing') && !own.includes(t.title)).map(t => t.title).slice(0, max)
-}
-export const PLAN_REVIEW_HOW = `How to run "${PLAN_REVIEW_TITLE}": before step 1, start one subagent with model "sonnet" that gets no history, only the brief and the step list above. Ask it, as a staff engineer, for at most 5 points: a wrong assumption, a missing step, a simpler route, a step that can break something. It may read the files the plan names and nothing else, and it writes no code. Change the plan where it is right, and say in one line what you changed and what you rejected.`
-
-/** The step a risky plan starts with, or none: a small plan, a plan with no code, and one that already has a plan review are left alone. */
-export function planReviewSteps(plan: Pick<Plan, 'code' | 'tasks'>, isOn = true): Step[] {
-  if (!isOn || !isRiskyPlan(plan) || plan.tasks.some(t => /plan review/i.test(t.title))) return []
-  return [{ title: PLAN_REVIEW_TITLE, tier: 'sonnet', why: 'Catch a wrong plan early', parallel: false }]
-}
-
-/**
- * What "done" means in a brief ("Done when: ...", "Definition of done: ..."), as one line; '' when the brief names
- * none. The line ends at the next "Label:" or blank line, and one too short to be a condition is not a goal.
- */
-export function doneWhen(brief: string): string {
-  const m = /(?:^|[\s.;])(?:[Dd]one when|[Dd]efinition of done)\s*[:=]\s*([\s\S]+?)(?=\s+[A-Z][A-Za-z ]{0,24}:\s|\n\s*\n|$)/.exec(brief)
-  const text = (m?.[1] ?? '').replace(/\s+/g, ' ').trim()
-  return text.length >= 12 && text.includes(' ') ? clip(text, 400) : ''
-}
 
 // ------------------------------------------------------------ verify gate
 // After a turn that changed files the deck runs the project's own check in the background. A pass costs no tokens; a
@@ -1235,24 +936,11 @@ export function syncTodos(tasks: Task[], todos: unknown, now: number): Task[] {
   return tasks.map(card => setCard(card, wanted.find(w => w.to && sameTitle(w.title, card.title))?.to, now))
 }
 
-/** The todo card a starting agent takes: one its description or prompt names (matched, so its end may close the card),
- * else the first of its model tier, else the first non-Haiku card, else the first. */
-export function pickCard(tasks: Task[], tier: Task['tier'] | null, hints: string[] = []): { id: number; matched: boolean } | null {
-  const todo = tasks.filter(t => t.status === 'todo')
-  const named = todo.find(t => hints.some(h => sameTitle(t.title, h)))
-  if (named) return { id: named.id, matched: true }
-  const t = (tier ? todo.find(x => x.tier === tier) : todo.find(x => x.tier !== 'haiku')) ?? todo[0]
-  return t ? { id: t.id, matched: false } : null
-}
-
-/** The card a starting subagent works: the todo or doing card its description or prompt names, else a new Doing card
- * titled by its description, so every agent the chat shows is on the board. */
-export function agentCard(tasks: Task[], hints: string[], tier: Task['tier'], now: number): { tasks: Task[]; id: number } {
+/** The to-do a starting subagent works: the open one its description or prompt names, moved to Doing. An agent that
+ * names none takes none (id null): it has its own live card, and the to-do list stays the model's own list. */
+export function agentCard(tasks: Task[], hints: string[], now: number): { tasks: Task[]; id: number | null } {
   const named = tasks.find(t => t.status !== 'done' && t.status !== 'failed' && t.status !== 'skipped' && hints.some(h => sameTitle(t.title, h)))
-  if (named) return { id: named.id, tasks: tasks.map(t => (t.id === named.id ? setCard(t, 'doing', now) : t)) }
-  const title = hints.map(h => h.replace(/\s+/g, ' ').trim()).find(Boolean)?.slice(0, 80) || 'Subagent'
-  const id = Math.max(0, ...tasks.map(t => t.id)) + 1
-  return { id, tasks: [...tasks, { id, title, tier, why: 'Subagent', parallel: false, status: 'doing', tokens: 0, startedAt: now }] }
+  return named ? { id: named.id, tasks: tasks.map(t => (t.id === named.id ? setCard(t, 'doing', now) : t)) } : { id: null, tasks }
 }
 
 /** `Todo: <title>`, `Done: <title>` and `Skip: <title>` lines in a reply, the board marks for a chat that has no task

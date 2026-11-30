@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+import * as F from './flight'
 import * as G from './guidelines'
 import * as L from './lib'
 import type { Task } from '../types'
@@ -21,27 +22,6 @@ test('parseJudge: closes only the asked cards, done wins over skip, junk marks n
   expect(L.judgePrompt('All pushed.', open)).toContain('2: Smoke test prod /ws and /live')
   // a plan the answer did not follow: its cards are skipped, not left as work to do
   expect(L.JUDGE_SYSTEM).toContain('took the request to mean other work')
-})
-
-test('routing: mechanical work goes to Haiku, risky work to Opus, the rest to Sonnet', () => {
-  expect(L.tierOf('Rename the field mCount to mTotal')).toBe('haiku')
-  expect(L.tierOf('Fix the typo in the settings label')).toBe('haiku')
-  expect(L.tierOf('Add a daily streak popup with tests')).toBe('sonnet')
-  expect(L.tierOf('Find the root cause of the intermittent race condition')).toBe('opus')
-})
-
-test('parsePlan: a clear plan keeps tiers and falls back for missing ones', () => {
-  const raw = '```json\n{"isClear":true,"questions":[],"prompt":"Do X","tasks":[{"title":"Rename a var","tier":"haiku","why":"one place"},{"title":"Design the sync architecture"}]}\n```'
-  const plan = L.parsePlan(raw)
-  expect(plan?.isClear).toBe(true)
-  expect(plan?.tasks.map(t => t.tier)).toEqual(['haiku', 'opus'])
-})
-
-test('parsePlan: questions mean not clear, junk is null', () => {
-  const plan = L.parsePlan('{"isClear":false,"questions":["Which scene?"],"prompt":"","tasks":[]}')
-  expect(plan?.isClear).toBe(false)
-  expect(plan?.questions).toEqual(['Which scene?'])
-  expect(L.parsePlan('no json here')).toBe(null)
 })
 
 test('model buckets and billed tokens ignore cache reads', () => {
@@ -108,27 +88,28 @@ test('handoff carries rules, repo state and only the open tasks as next steps', 
     { id: 1, title: 'Done thing', tier: 'haiku', why: '', status: 'done', tokens: 0 },
     { id: 2, title: 'Open thing', tier: 'sonnet', why: '', status: 'todo', tokens: 0 },
   ] as Task[]
-  const md = L.handoffMarkdown({ goal: 'Ship it', tasks, rules: L.DEFAULT_RULES, git: null, date: '2026-10-13' })
+  const md = L.handoffMarkdown({ tasks, rules: L.DEFAULT_RULES, git: null, date: '2026-10-13' })
   expect(md).toContain('Rules every new chat must follow')
   expect(md).toContain('- Open thing')
   expect(md.split('## Next steps')[1]).not.toContain('Done thing')
   expect(md).not.toContain('continue with the first open task')
   expect(md).not.toContain('## Last answer')
-  const withAnswer = L.handoffMarkdown({ goal: 'Ship it', tasks, rules: '', git: null, date: '2026-11-02', summary: 'Answer given.', lastAnswer: 'Plan: route by room code.' })
+  const withAnswer = L.handoffMarkdown({ tasks, rules: '', git: null, date: '2026-11-02', summary: 'Answer given.', lastAnswer: 'Plan: route by room code.' })
   expect(withAnswer).toContain('## Last answer')
   expect(withAnswer).toContain('Plan: route by room code.')
-  // what really happened comes before the deck's possibly stale plan
-  expect(withAnswer.indexOf('## Last answer')).toBeLessThan(withAnswer.indexOf('## Goal'))
+  // what really happened comes before the deck's possibly stale to-do list
+  expect(withAnswer.indexOf('## Last answer')).toBeLessThan(withAnswer.indexOf('## Tasks'))
+  expect(withAnswer).not.toContain('## Goal')
 })
 
-test('handoff keeps the recent requests word for word and the live work file, before the plan', () => {
-  const md = L.handoffMarkdown({ goal: 'g', tasks: [], rules: '', git: null, date: 'd', recentAsks: ['fix each game\none by one'], liveWork: '- [x] Call Break\n- [ ] Hearts' })
+test('handoff keeps the recent requests word for word and the live work file, before the to-do list', () => {
+  const md = L.handoffMarkdown({ tasks: [], rules: '', git: null, date: 'd', recentAsks: ['fix each game\none by one'], liveWork: '- [x] Call Break\n- [ ] Hearts' })
   expect(md).toContain('> fix each game\n> one by one')
   expect(md).toContain('## Live work file')
   expect(md).toContain('- [ ] Hearts')
-  expect(md.indexOf('## Live work file')).toBeLessThan(md.indexOf('## Goal'))
-  expect(L.handoffMarkdown({ goal: 'g', tasks: [], rules: '', git: null, date: 'd' })).not.toContain('recent requests')
-  expect(L.handoffAsk('g', [])).toContain('Name the exact place being worked on')
+  expect(md.indexOf('## Live work file')).toBeLessThan(md.indexOf('## Tasks'))
+  expect(L.handoffMarkdown({ tasks: [], rules: '', git: null, date: 'd' })).not.toContain('recent requests')
+  expect(L.handoffAsk([])).toContain('Name the exact place being worked on')
 })
 
 test('fresh chat: a carried message is done, otherwise the new chat reads and waits instead of starting tasks', () => {
@@ -160,14 +141,6 @@ test('clip keeps the head and the tail, where an answer puts its fix list', () =
   expect(cut.endsWith('a b c')).toBe(true)
 })
 
-test('planner rules: questions are answered in chat, and "fix it" means what the last answer proposed', () => {
-  expect(L.PLANNER_SYSTEM).toContain('answered in chat, never built')
-  expect(L.PLANNER_SYSTEM).toContain('points back at the chat')
-  // a question plan is one Sonnet step, so it is not attached and the board and goal stay as they were
-  const q = L.parsePlan('{"isClear":true,"questions":[],"prompt":"Answer","code":false,"tasks":[{"title":"Answer in chat","tier":"sonnet","why":"question"}]}')
-  expect(q && L.isWorthAttaching(q)).toBe(false)
-})
-
 test('caveman, clean code, auto-plan and Auto Clean are always on: no switch, and a stale off value is ignored', async ($, on) => {
   mock.clock(on, { now: 1_791_868_793_562 })
   mock.store(on, { 'deck.cave': false, 'deck.clean': false, 'deck.auto': false, 'deck.autoClean': false })
@@ -192,22 +165,6 @@ test('caveman, clean code, auto-plan and Auto Clean are always on: no switch, an
   expect(all).not.toMatch(/Caveman ON|Clean code|Auto-plan|Auto Clean/)
 })
 
-test('waves: consecutive parallel tasks go together, others alone', () => {
-  const mk = (id: number, parallel: boolean): Task => ({ id, title: `t${id}`, tier: 'haiku', why: '', status: 'todo', tokens: 0, parallel })
-  expect(L.nextWave([mk(1, true), mk(2, true), mk(3, false)]).map(t => t.id)).toEqual([1, 2])
-  expect(L.nextWave([mk(3, false), mk(4, true)]).map(t => t.id)).toEqual([3])
-  expect(L.nextWave([1, 2, 3, 4, 5, 6].map(i => mk(i, true))).length).toBe(4)
-})
-
-test('auto-plan attaches a plan only when it adds something', () => {
-  const one = { isClear: true, questions: [], prompt: 'p', tasks: [{ title: 'Add a button', tier: 'sonnet' as const, why: '', parallel: false }] }
-  const two = { ...one, tasks: [...one.tasks, { title: 'Rename label', tier: 'haiku' as const, why: '', parallel: true }] }
-  expect(L.isWorthAttaching(one)).toBe(false)
-  expect(L.isWorthAttaching(two)).toBe(true)
-  expect(L.planContext(two)).toContain('[Haiku ∥] Rename label')
-  expect(L.GO_WORDS.test('go ahead')).toBe(true)
-})
-
 test('cold check: only big contexts idle past the cache lifetime count', () => {
   const min = 60_000
   expect(L.coldCheck(69 * min, 10 * min, 60, 80_000, 50_000).isCold).toBe(false)
@@ -223,14 +180,6 @@ test('rewrite cost and keep-warm verdict follow the cache-tax rules', () => {
   expect(L.warmVerdict({ cache_read_input_tokens: 100_000, cache_creation_input_tokens: 10_000 })).toBe('stop')
   expect(L.warmVerdict({ cache_read_input_tokens: 0, cache_creation_input_tokens: 100_000 })).toBe('stop')
   expect(L.warmVerdict(undefined)).toBe('stop')
-})
-
-test('planner prompt carries the chat, the questions and the answers so nothing is asked twice', () => {
-  const p = L.plannerPrompt('check admob', ['all three admob'], ['Which projects?'], ['User: compare the three games'])
-  expect(p).toContain('Recent conversation')
-  expect(p).toContain('Q1: Which projects?')
-  expect(p).toContain('Answer: all three admob')
-  expect(L.PLANNER_SYSTEM).toContain('Default to isClear=true')
 })
 
 test('context segments: one run per used category, never wider than the bar', () => {
@@ -278,54 +227,11 @@ test('the pane draws on the terminal and the desktop', async ($, on) => {
   }
 })
 
-test('guidelines: core stays small and sections are picked per step and tier', () => {
-  const plan = (tasks: [string, 'haiku' | 'sonnet' | 'opus'][]) => ({
-    isClear: true,
-    questions: [],
-    prompt: 'p',
-    tasks: tasks.map(([title, tier]) => ({ title, tier, why: '', parallel: false })),
-  })
-  expect(G.CORE.split(/\s+/).length).toBeLessThan(G.CORE_MAX_WORDS)
-  const rename = plan([['Rename label in menu', 'haiku']])
-  expect(G.pickForPlan(rename)[0]!.sections).toEqual([])
-  expect(G.guidelineExtras(rename)).toBe('')
-  const arch = plan([
-    ['Design module boundaries for the save system', 'opus'],
-    ['Fix crash when save file is empty', 'sonnet'],
-  ])
-  const picks = G.pickForPlan(arch)
-  expect(picks[0]!.sections).toContain('design')
-  expect(picks[1]!.sections).toContain('bug')
-  expect(picks[1]!.sections).not.toContain('design')
-  expect(G.finalPass(arch)).toContain('Final pass')
-  expect(L.planContext(arch).match(/Final pass/g)?.length).toBe(1)
-  expect(L.planContext(rename)).not.toContain('Final pass')
-  console.log(JSON.stringify(picks), G.guidelineExtras(arch).split(/\s+/).length, 'words')
-})
-
 test('clean-code rules: the word budget holds (at most 15% above the 1083 words before the rewrite)', () => {
   const words = (text: string) => text.split(/\s+/).filter(Boolean).length
-  const total = words(G.CORE) + words(G.UNITY_RULES) + G.SECTIONS.reduce((n, s) => n + words(s.text), 0)
+  const total = words(G.CORE) + words(G.UNITY_RULES)
   expect(total).toBeLessThanOrEqual(Math.round(1083 * 1.15))
   expect(words(G.CORE)).toBeLessThan(G.CORE_MAX_WORDS)
-})
-
-test('each tier has its own working bot that blinks, sparkles in changing colors, loops, stays narrow and can hold still', () => {
-  const tiers = ['opus', 'sonnet', 'haiku']
-  const seqs = tiers.map(t => Array.from({ length: 24 }, (_, f) => L.workingBot(t, f)))
-  expect(new Set(seqs.map(s => s.map(b => b.face).join(''))).size).toBe(3)
-  // a fixed-width face keeps the card title still
-  expect(seqs.flat().every(b => [...b.face].length === 5 && [...b.spark].length === 1)).toBe(true)
-  expect(tiers.every(t => new Set(Array.from({ length: 8 }, (_, f) => L.workingBot(t, f).face)).size > 1)).toBe(true)
-  expect(new Set(seqs[0]!.map(b => b.sparkColor)).size).toBeGreaterThan(3)
-  expect(L.workingBot('opus', -3)).toEqual(L.workingBot('opus', 3))
-  expect(L.workingBot('unknown', 0)).toEqual(L.workingBot('sonnet', 0))
-  // ambiguous-width glyphs (• ° ◎ ♪ ☆ ★ and friends) draw two cells in some terminals, so only known narrow ones
-  const NARROW = /^[\x20-\x7e◕◉▿ᴗᵔᗜ♫✦✧✶✷✸✹✺]+$/
-  expect(seqs.flat().every(b => NARROW.test(b.face + b.spark))).toBe(true)
-  // reduced motion holds the first frame at any frame number
-  expect(new Set(Array.from({ length: 8 }, (_, f) => JSON.stringify(L.workingBot('haiku', f, true)))).size).toBe(1)
-  expect(L.workingBot('haiku', 5, true)).toEqual(L.workingBot('haiku', 0))
 })
 
 test('token saved: a tool shows as unavailable only when it is not connected and saved nothing', () => {
@@ -339,42 +245,7 @@ test('token saved: a tool shows as unavailable only when it is not connected and
   expect(L.toolAvailable('caveman', servers, undefined, 0)).toBe(true)
 })
 
-test('Unity rules ride in the plan only for Unity projects whose steps write C#', () => {
-  const plan = { isClear: true, questions: [], prompt: 'x', tasks: [{ title: 'a', tier: 'sonnet' as const, why: '', parallel: false }] }
-  expect(L.planContext(plan)).not.toContain('SerializeField')
-  expect(L.planContext(plan, { unity: true })).toContain('SerializeField')
-  // a TypeScript fix in a Unity folder, or any step the planner says is not C#, does not pay for the C# rules
-  expect(L.planContext({ ...plan, csharp: false }, { unity: true })).not.toContain('SerializeField')
-  expect(L.planContext({ ...plan, csharp: true }, { unity: true })).toContain('SerializeField')
-  const parsed = L.parsePlan('{"isClear":true,"questions":[],"prompt":"Fix","code":true,"csharp":false,"tasks":[{"title":"Fix null check in lib.ts","tier":"haiku","why":"","parallel":false}]}')
-  expect(parsed?.csharp).toBe(false)
-  expect(L.parsePlan('{"isClear":true,"questions":[],"prompt":"Fix","tasks":[{"title":"Fix","tier":"haiku","why":"","parallel":false}]}')?.csharp).toBeUndefined()
-})
-
 const card = (id: number, title: string, status: Task['status'] = 'todo'): Task => ({ id, title, tier: 'sonnet', why: '', status, tokens: 0, parallel: false })
-
-// words the deck adds per message: the plan text (steps, run rules, rules for the steps, the Unity rules when a
-// step writes C#); the session sections (core, house and caveman) are sent once per chat
-const words = (text: string) => text.split(/\s+/).filter(Boolean).length
-const sample = (tasks: [string, 'haiku' | 'sonnet'][], code: boolean, csharp: boolean) => ({
-  isClear: true,
-  questions: [],
-  prompt: 'Brief: caveman style request.',
-  code,
-  csharp,
-  tasks: tasks.map(([title, tier]) => ({ title, tier, why: 'why', parallel: false })),
-})
-test('injected words: a TypeScript fix in a Unity folder pays no C# rules, and each sample stays in budget', () => {
-  const tinyFix = words(L.planContext(sample([['Fix null check in hooks/lib.ts', 'haiku']], true, false), { unity: true }))
-  const feature = words(L.planContext(sample([['Add pause button to GameHud.cs', 'sonnet'], ['Wire pause to GameManager.cs', 'sonnet']], true, true), { unity: true }))
-  const notes = words(L.planContext(sample([['Draft store release notes in chat', 'sonnet'], ['Summarise changes for the owner', 'haiku']], false, false), { unity: true }))
-  const session = words(`${L.HOUSE_SECTION}\n${G.CORE}\n${L.CAVEMAN_SECTION}`)
-  console.log(`injected words: tiny fix ${tinyFix}, C# feature ${feature}, non-code ${notes}; session sections ${session}`)
-  expect(tinyFix).toBeLessThan(200)
-  expect(notes).toBeLessThan(300)
-  expect(feature).toBeGreaterThan(tinyFix + 400) // the Unity rules are the difference
-  expect(session).toBeLessThan(400)
-})
 
 test('board sync: a TodoWrite list moves cards forward by title', () => {
   const list = [card(1, 'Map data flow'), card(2, 'Fix done tasks staying in ToDo'), card(3, 'Verify')]
@@ -405,22 +276,12 @@ test('board sync: the model task list can reopen a card ticked too early; junk l
   expect(L.statusOfTask('completed')).toBe('done')
 })
 
-test('board: a starting agent takes the card its description or prompt names; a guess is not a match', () => {
-  const list = [card(1, 'Read pixel size of reference screenshots'), { ...card(2, 'Export PNGs at matched size'), tier: 'haiku' as const }, card(3, 'Verify every file dimension')]
-  expect(L.pickCard(list, 'haiku', ['Export PNGs at matched size'])).toEqual({ id: 2, matched: true })
-  expect(L.pickCard(list, 'haiku', ['', 'Step title: Verify every file dimension. Done when sizes match.'])).toEqual({ id: 3, matched: true })
-  expect(L.pickCard(list, 'haiku', ['Find tutorial events'])).toEqual({ id: 2, matched: false })
-  expect(L.pickCard(list, null, [])).toEqual({ id: 1, matched: false })
-  expect(L.pickCard([card(1, 'Done already', 'done')], null, ['Done already'])).toBeNull()
-})
-
-test('handoff prompt: carries the current goal and only the unfinished cards', () => {
-  const ask = L.handoffAsk('Fix the board ticking', [card(1, 'Trace the cause', 'done'), card(2, 'Apply the fix', 'doing'), card(3, 'Push the release')])
-  expect(ask).toContain('Current goal: Fix the board ticking')
+test('handoff prompt: carries only the unfinished cards', () => {
+  const ask = L.handoffAsk([card(1, 'Trace the cause', 'done'), card(2, 'Apply the fix', 'doing'), card(3, 'Push the release')])
   expect(ask).toContain('- Apply the fix (doing)')
   expect(ask).toContain('- Push the release (todo)')
   expect(ask).not.toContain('Trace the cause')
-  expect(L.handoffAsk('', [])).not.toContain('Current goal')
+  expect(L.handoffAsk([])).not.toContain('Unfinished board tasks')
 })
 
 test('board sync: a reworded long title is the same card, a short one must match exactly', () => {
@@ -476,9 +337,8 @@ test('board follows the chat: TodoWrite completes a plan card and adds a new one
   const ui = await $.ui.mount({ plugin: 'command-deck', surface: 'terminal', component: 'Pane', props: {}, requestId: 'command-deck' } as any)
   const all = (await ui.findAll({ type: 'Text' })).map(x => x.text).join(' | ')
   expect(all).toContain('2/4 done')
-  expect(all).toMatch(/▍TODO 1 \| 1 \| □ ○ \[Sonnet\] Fix done tasks/)
-  expect(all).toMatch(/▍DOING 1 \| 1 \| ■ \S+ \[Sonnet\] Brand new step/)
-  expect(all).toMatch(/▍DONE 2 \| 2 \| ■ ✔ \[Sonnet\] Map the data flow/)
+  // one slim row a card: the running one first, then what is open, then what closed
+  expect(all).toMatch(/to-do · 2\/4 done .*◐ \| Brand new step \| □ \| Fix done tasks staying in ToDo \| ✓ \| Map the data flow/)
   // the bar above the lanes is Boxes the layout sizes, never a count of characters: one equal stretch per card in board
   // order (done, todo, doing, done), then the percent, which is the row's last box and never shrinks
   const boxes: any[] = []
@@ -561,15 +421,14 @@ test('token saved: a Graphify query counts and its row turns live; every tool ke
   expect(all).toMatch(/● \| Caveman \| on/)
 })
 
-test('board: an agent takes the card it names, else gets its own Doing card', () => {
+test('board: an agent takes the to-do it names; one that names none takes none and adds none', () => {
   const list = [card(1, 'Export PNGs at matched size'), card(2, 'Verify', 'done')]
-  const named = L.agentCard(list, ['Export PNGs at matched size'], 'haiku', 5)
+  const named = L.agentCard(list, ['Export PNGs at matched size'], 5)
   expect(named.id).toBe(1)
-  expect(named.tasks[0]?.status).toBe('doing')
-  const own = L.agentCard(list, ['Find board sync hooks', 'long prompt'], 'haiku', 5)
-  expect(own.id).toBe(3)
-  expect(own.tasks[2]).toMatchObject({ title: 'Find board sync hooks', tier: 'haiku', status: 'doing', startedAt: 5 })
-  expect(L.agentCard([], ['', '  '], 'sonnet', 5).tasks[0]?.title).toBe('Subagent')
+  expect(named.tasks[0]).toMatchObject({ status: 'doing', startedAt: 5 })
+  const own = L.agentCard(list, ['Find board sync hooks', 'long prompt'], 5)
+  expect(own.id).toBeNull()
+  expect(own.tasks).toBe(list)
 })
 
 test('board: Todo and Done lines in a reply add and close cards', () => {
@@ -587,28 +446,18 @@ test('board: Todo and Done lines in a reply add and close cards', () => {
 test('board: a Skip line closes a card as skipped, so dropped work leaves Todo without counting as done', () => {
   const marks = L.boardMarks('Dropped the tests.\nSkip: Add EditMode tests for three game modes\n- Skipped: Smoke test run: confirm the whole change works\nSkip: Not on the board')
   expect(marks.skip).toEqual(['Add EditMode tests for three game modes', 'Smoke test run: confirm the whole change works', 'Not on the board'])
-  const out = L.applyMarks([card(1, 'Add EditMode tests for three game modes'), card(2, L.SMOKE_TITLE), card(3, 'Find crash root cause')], marks, 9)
+  const out = L.applyMarks([card(1, 'Add EditMode tests for three game modes'), card(2, 'Smoke test run: confirm the whole change works'), card(3, 'Find crash root cause')], marks, 9)
   expect(out.map(t => [t.title, t.status])).toEqual([
     ['Add EditMode tests for three game modes', 'skipped'],
-    [L.SMOKE_TITLE, 'skipped'],
+    ['Smoke test run: confirm the whole change works', 'skipped'],
     ['Find crash root cause', 'todo'],
   ])
   expect(out[0]?.endedAt).toBe(9)
   // a skipped card is closed: no new agent picks it up
-  expect(L.agentCard(out, ['Add EditMode tests for three game modes'], 'sonnet', 10).id).toBe(4)
+  expect(L.agentCard(out, ['Add EditMode tests for three game modes'], 10).id).toBeNull()
 })
 
-test('plan: the smoke test card joins plans that change code only', () => {
-  const steps = [{ title: 'Rewrite release notes', tier: 'sonnet' as const, why: '', parallel: false }]
-  expect(L.withSmokeTask(steps, false).map(t => t.title)).toEqual(['Rewrite release notes'])
-  expect(L.withSmokeTask(steps).map(t => t.title)).toEqual(['Rewrite release notes', L.SMOKE_TITLE])
-  const json = (code: string) => `{"isClear":true,"questions":[],"prompt":"p",${code}"tasks":[{"title":"Rewrite release notes","tier":"sonnet","why":"w","parallel":false}]}`
-  expect(L.parsePlan(json('"code":false,'))?.code).toBe(false)
-  // an older planner answer without the field keeps the smoke card
-  expect(L.parsePlan(json(''))?.code).toBe(true)
-})
-
-test('board follows agents and replies without a plan: agent card Doing then done, a Done line closes a card', async ($, on) => {
+test('live view: an agent gets its own card, a log line and a history entry, never a to-do; a Done line closes a to-do', async ($, on) => {
   mock.clock(on, { now: 1_791_868_793_562 })
   mock.store(on, { 'deck.tasks.s1': [card(1, 'Register GA dimensions')] })
   on('session.start', () => ({ cwd: '/tmp/x' }) as any)
@@ -629,11 +478,72 @@ test('board follows agents and replies without a plan: agent card Doing then don
     return all
   }
   await $.agent.spawn({ description: 'Find board sync hooks', prompt: 'look', subagentType: 'Explore' } as any)
-  expect(await board()).toMatch(/▍DOING 1 \| 1 \| .*\(.ᴗ.\)\S \[Haiku\] Find board sync hooks/)
-  await $.turn.complete({ agentId: 'a1', answer: 'found' } as any)
-  expect(await board()).toMatch(/▍DONE 1 \| 1 \| ■ ✔ \[Haiku\] Find board sync hooks/)
-  await $.turn.complete({ answer: 'Registered.\nDone: Register GA dimensions' } as any)
-  expect(await board()).toContain('2/2 done')
+  const running = await board()
+  expect(running).toContain('BOARD  1 running · 1 agent · 0/1 done')
+  expect(running).toMatch(/Explore · haiku \| starting… \| ◐ running/)
+  expect(running).toMatch(/Find board… \| spawned · Explore/)
+  // the to-do list stays the model's own list
+  expect(running).toContain('to-do · 0/1 done')
+  await $.turn.complete({ agentId: 'a1', answer: 'found', reason: 'answer', durationMs: 65_000 } as any)
+  const ended = await board()
+  expect(ended).toContain('BOARD  0 running · 1 agent · 0/1 done')
+  expect(ended).toMatch(/✓ done .*Find board sy… \| done · 1m05s/)
+  expect(ended).toMatch(/HISTORY {2}1/)
+  await $.turn.complete({ answer: 'Registered.\nDone: Register GA dimensions', reason: 'answer', durationMs: 4000 } as any)
+  const after = await board()
+  expect(after).toContain('1/1 done')
+  expect(after).toMatch(/TURN {2}last 4s .*4s · 1 agent · 0 edits · 0 errors/)
+})
+
+test('live view: checks fill the gate, a denied one is logged, masked; a reviewer consult shows its advice', async ($, on) => {
+  mock.clock(on, { now: 1_791_868_793_562 })
+  mock.store(on, {})
+  on('session.start', () => ({ cwd: '/tmp/x' }) as any)
+  on('session.id', () => ({ value: 's1' }) as any)
+  on('command.register', () => ({ value: undefined }) as any)
+  on('ui.open', () => ({ value: undefined }) as any)
+  on('process.run', () => ({ value: { stdout: '', stderr: '', code: 1 } }) as any)
+  on('session.usage', () => ({ value: undefined }) as any)
+  on('fs.write', () => ({ value: undefined }) as any)
+  on('fs.exists', () => ({ value: false }) as any)
+  on('agent.spawn', () => ({ agentId: 'r1', model: 'opus' }) as any)
+  on('turn.complete', () => ({ text: '' }) as any)
+  on('tool.check', (_$: any, e: any) => ({ decision: e.tool === 'Bash' ? 'deny' : 'allow' }) as any)
+  await $.session.start({ cwd: '/tmp/x', surface: null, isInteractive: false } as any)
+  await $.tool.check({ tool: 'Read', tool_use_id: 'c1', input: { file_path: '/a/b/c.ts' } } as any)
+  await $.tool.check({ tool: 'Bash', tool_use_id: 'c2', input: { command: 'curl -H "Authorization: Bearer abcdef123456" x' } } as any)
+  await $.agent.spawn({ description: 'Review the plan', prompt: 'read', subagentType: 'architect' } as any)
+  await $.turn.complete({ agentId: 'r1', answer: '## Split the hook first\nmore', reason: 'answer', durationMs: 1000 } as any)
+  const ui = await $.ui.mount({ plugin: 'command-deck', surface: 'desktop', component: 'Pane', props: { bodyColumns: 80 }, requestId: 'command-deck' } as any)
+  const all = (await ui.findAll({ type: 'Text' })).map(x => x.text).join(' | ')
+  await ui.unmount()
+  expect(all).toContain('GATE  2 checks · 1 denied')
+  expect(all).toMatch(/gate \| denied by rule · Bash → curl -H "Authorization: Bearer •••/)
+  expect(all).not.toContain('abcdef123456')
+  // a reviewer is a consult, not an agent card
+  expect(all).toContain('REVIEWER  on call · 1 consult')
+  expect(all).toContain('» Split the hook first')
+  expect(all).not.toContain('1 agent')
+})
+
+test('live view, pure: models read as people say them, secrets are masked, a pending check settles, cards give way to lanes', () => {
+  expect(F.prettyModel('claude-opus-5-5[1m]')).toBe('Opus 5.5 1M')
+  expect(F.prettyModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0')).toBe('Sonnet 4.5')
+  expect(F.redact('git push https://bob:hunter2@host/x')).toBe('git push https://bob:•••@host/x')
+  expect(F.redact('API_KEY=abc123 run')).toBe('API_KEY=••• run')
+  const ask = { id: 'c1', tool: 'Bash', bucket: 'shell' as const, verdict: 'ask' as const, inSubagent: false, detail: 'Bash → ls', at: 1 }
+  const pending = F.recordCheck(F.DEFAULT_GATE, ask)
+  expect(F.gateSummary(pending)).toMatchObject({ ask: 1, total: 1 })
+  expect(F.gateSummary(F.settleCheck(pending, 'c1', true))).toMatchObject({ ask: 0, cleared: 1, total: 1 })
+  expect(F.gateSummary(F.settleCheck(pending, 'c1', false))).toMatchObject({ ask: 0, deny: 1 })
+  // 20 cells a card and a gap between: a 56-cell frame holds two, so a third agent turns them into lanes
+  expect(F.cardsFit(56, F.MAX_CARDS)).toBe(2)
+  expect(F.cardsFit(80, F.MAX_CARDS)).toBe(3)
+  const a = { ...F.normalizeCard({}), id: 'a', spawnedAt: 0 + 1, endedAt: 51 }
+  const b = { ...F.normalizeCard({}), id: 'b', spawnedAt: 51, endedAt: null }
+  expect(F.lanes([a, b], 101, 10)).toEqual([{ id: 'a', before: 0, bar: 5, after: 5 }, { id: 'b', before: 5, bar: 5, after: 0 }])
+  // a resumed agent keeps its card and tallies
+  expect(F.addCard([{ ...a, status: 'done', steps: 4 }], { ...a, steps: 0, description: 'again' })).toMatchObject([{ status: 'running', steps: 4, endedAt: null, description: 'again' }])
 })
 
 test('token saved: CMD Deck sums the deck and every tool, shown last under a line', async ($, on) => {
@@ -687,9 +597,8 @@ test('board judge: an answer without Done/Skip lines still closes the cards it s
   const ui = await $.ui.mount({ plugin: 'command-deck', surface: 'terminal', component: 'Pane', props: {}, requestId: 'command-deck' } as any)
   const all = (await ui.findAll({ type: 'Text' })).map(x => x.text).join(' | ')
   await ui.unmount()
-  expect(all).toContain('TODO 1')
-  expect(all).toContain('Write release notes')
-  expect(all).toMatch(/DONE 2/)
+  expect(all).toContain('to-do · 1/2 done')
+  expect(all).toMatch(/□ \| Write release notes \| ✓ \| Confirm \/ws rate rule live in Cloudflare \| – \| Smoke test prod/)
 })
 
 test('token saved: each tool reads active, not active or not installed', () => {
@@ -760,33 +669,6 @@ test('token saved: RTK savings come from today in its JSON, its hook from rtk ve
   expect(L.rtkHooked('')).toBe(false)
 })
 
-test('a message with images is never held back for questions, and the planner is told they exist', () => {
-  const unclear = { isClear: false, questions: ['Which texts?'], prompt: '', tasks: [] }
-  expect(L.mayAsk(unclear, false, 0)).toBe(true)
-  expect(L.mayAsk(unclear, false, 2)).toBe(false)
-  expect(L.mayAsk(unclear, true, 0)).toBe(false)
-  expect(L.plannerPrompt('make it look like these', [], [], [], 2)).toContain('attached 2 image(s)')
-  expect(L.plannerPrompt('make it look like these', [])).not.toContain('attached')
-})
-
-test('running stretch shimmers: a two-cell highlight sweeps through it, deterministic per frame, held lit by reducedMotion', () => {
-  // empty and one-cell stretches: nothing to sweep past, and no output beyond the cells
-  expect(L.shimmerMask(0, 3)).toEqual([])
-  expect(L.shimmerMask(Number.NaN, 3)).toEqual([])
-  expect(L.shimmerMask(1, 0)).toEqual([true])
-  expect(L.shimmerMask(1, 2)).toEqual([false])
-  // five cells: the highlight enters, crosses, leaves, then rests two frames and starts again
-  const frames = [0, 1, 2, 3, 4, 5, 6, 7].map(f => L.shimmerMask(5, f).map(x => (x ? 'x' : '.')).join(''))
-  expect(frames).toEqual(['x....', 'xx...', '.xx..', '..xx.', '...xx', '....x', '.....', 'x....'])
-  // repeat: same input, same output; a highlight never leaves the stretch
-  for (let f = -20; f < 200; f++) {
-    expect(L.shimmerMask(7, f)).toEqual(L.shimmerMask(7, f))
-    expect(L.shimmerMask(7, f).length).toBe(7)
-  }
-  // reducedMotion: every cell lit on every frame
-  expect(L.shimmerMask(4, 9, true)).toEqual([true, true, true, true])
-})
-
 test('board progress: one colored stretch per card, skipped cards leave the count', () => {
   const mk = (status: Task['status'], id: number): Task => ({ id, title: `t${id}`, tier: 'sonnet', why: '', status, tokens: 0 })
   const board = [mk('done', 1), mk('doing', 2), mk('todo', 3), mk('skipped', 4), mk('failed', 5)]
@@ -838,8 +720,6 @@ const drain = async (s: any) => {
   while (!r.done) r = await it.next()
   return r.value
 }
-const planJson = (effort: string) =>
-  JSON.stringify({ isClear: true, questions: [], prompt: 'p', code: false, effort, tasks: [{ title: 'Answer in chat', tier: 'sonnet', why: 'w', parallel: false }] })
 const human = (text: string) => ({ text, origin: { kind: 'composer' }, wait: false }) as any
 
 test('effort: a named level wins, mode 1 only lowers, mode 2 may raise, saving caps at medium, no session level sends nothing', () => {
@@ -884,11 +764,9 @@ test('effort: a named level wins, mode 1 only lowers, mode 2 may raise, saving c
   // the person changed their own level meanwhile: theirs is sent; and a family with no request yet starts at the session's
   expect(L.stepEffort({ routed: 'low', session: 'low', trust: undefined, ctxTokens: 90_000, prev: { sent: 'medium', session: 'high' } })).toBe('low')
   expect(L.stepEffort({ routed: 'low', session: 'high', trust: undefined, ctxTokens: 90_000 })).toBe('high')
-  expect(L.parsePlan(planJson('low'))?.effort).toBe('low')
-  expect(L.parsePlan(planJson('turbo'))?.effort).toBeUndefined()
 })
 
-test('effort routing: the planner level rides on the main request, a subagent request is left alone, a cache rewrite turns it off', async ($, on) => {
+test('effort routing: the picked level rides on the main request, a subagent request is left alone, a cache rewrite turns it off', async ($, on) => {
   boot(on)
   mock.store(on, {})
   const toasts: string[] = []
@@ -896,7 +774,7 @@ test('effort routing: the planner level rides on the main request, a subagent re
     toasts.push(JSON.stringify(e))
     return { value: undefined } as any
   })
-  on('model.complete', () => ({ value: { isAnswered: true, text: planJson('low'), usage: {} } }) as any)
+  on('model.complete', () => ({ value: { isAnswered: true, text: 'low', usage: {} } }) as any)
   on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }) as any)
   const sent: unknown[] = []
   let usage: unknown = null
@@ -964,7 +842,7 @@ test('caveman: the rules are inline with no skill to load, and every typed messa
   expect(seen.slice(4)).toEqual([[], []])
 })
 
-test('planner gate: a plain one-line question skips the planner call, a request with a build word does not', async ($, on) => {
+test('effort gate: a plain one-line question skips the effort call, a request with a build word does not', async ($, on) => {
   expect(L.isPlainQuestion('What does HideBannerAds do?')).toBe(true)
   expect(L.isPlainQuestion('Why is the Android export so slow on CI?')).toBe(true)
   expect(L.isPlainQuestion('Why is the Android build so slow on CI?')).toBe(false) // "build" may be an order: the planner decides
@@ -977,7 +855,7 @@ test('planner gate: a plain one-line question skips the planner call, a request 
   let calls = 0
   on('model.complete', () => {
     calls += 1
-    return { value: { isAnswered: true, text: planJson('medium'), usage: {} } } as any
+    return { value: { isAnswered: true, text: 'medium', usage: {} } } as any
   })
   on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }) as any)
   await $.session.start({ cwd: '/tmp/x', surface: null, isInteractive: false } as any)
@@ -1051,9 +929,9 @@ test('project memory: lasting facts leave the handoff note, join the memory file
   const grown = L.mergeFacts(edited, ['A new fact', 'a NEW fact.'], 2)
   expect(grown).toContain('## My notes\nShip on Fridays only.')
   expect(L.memoryFacts(grown)).toEqual(['Never push without a tag', 'A new fact'])
-  expect(L.handoffAsk('g', [], ['Use bun for tests.'])).toContain('Already known, do not repeat:\n- Use bun for tests.')
-  expect(L.handoffMarkdown({ goal: 'g', tasks: [], rules: 'r', git: null, date: 'd', memory: once })).toContain('## Project memory\n- Use bun for tests.\n- Never push without a tag')
-  expect(L.handoffMarkdown({ goal: 'g', tasks: [], rules: 'r', git: null, date: 'd' })).not.toContain('Project memory')
+  expect(L.handoffAsk([], ['Use bun for tests.'])).toContain('Already known, do not repeat:\n- Use bun for tests.')
+  expect(L.handoffMarkdown({ tasks: [], rules: 'r', git: null, date: 'd', memory: once })).toContain('## Project memory\n- Use bun for tests.\n- Never push without a tag')
+  expect(L.handoffMarkdown({ tasks: [], rules: 'r', git: null, date: 'd' })).not.toContain('Project memory')
   const files = boot(on, { 'memory.md': once })
   mock.store(on, {})
   on('model.fork', () => ({ value: { isAnswered: true, text: '- board done\n\n## Lasting facts\n- The pane has no terminal preview: test with ui.mount', usage: {} } }) as any)
@@ -1074,7 +952,7 @@ test('pane: the minimized form is a glance with no buttons, and the move buttons
   const mount = (props: object) => $.ui.mount({ plugin: 'command-deck', surface: 'desktop', component: 'Pane', props, requestId: 'command-deck' } as any)
   const small = await mount({ placement: 'widget' })
   expect(await small.findAll({ type: 'Button' })).toHaveLength(0)
-  expect((await small.findAll({ type: 'Text' })).map(x => x.text).join(' | ')).toMatch(/◆ DECK {2}1\/2 done/)
+  expect((await small.findAll({ type: 'Text' })).map(x => x.text).join(' | ')).toMatch(/◆ DECK {2}— ○ idle {2}1\/2 done/)
   await small.unmount()
   const full = await mount({ placement: 'dock', bodyColumns: 50 })
   const labels = async () => (await full.findAll({ type: 'Button' })).map(x => (x as any).props?.label ?? x.text)
@@ -1104,7 +982,7 @@ test('verify gate: nothing runs until the person allows the exact command; a pas
     ran.push(argv)
     return { stdout: 'ok 1\nFAIL board.test', stderr: '', exitCode }
   })
-  mock.store(on, { 'deck.tasks.s1': [card(1, L.SMOKE_TITLE)] })
+  mock.store(on, { 'deck.tasks.s1': [card(1, 'Smoke test run')] })
   on('tool.call', () => ({ result: {} }) as any)
   on('turn.complete', () => ({ text: '' }) as any)
   on('ui.toast', () => ({ value: undefined }) as any)
@@ -1144,7 +1022,7 @@ test('verify gate: nothing runs until the person allows the exact command; a pas
   await tick()
   expect(ran).toEqual([['/bin/sh', '-c', 'npm test']])
   expect(await texts(ui)).toMatch(/verify ✔/)
-  expect(await texts(ui)).toMatch(/▍DONE 1 \| 1 \| ■ ✔ \[Sonnet\] Smoke test run/)
+  expect(await texts(ui)).toMatch(/to-do · 1\/1 done .*✓ \| Smoke test run/)
   expect(sent).toEqual([])
   // a failure is sent to the model with the end of the output, twice at most for one typed message
   exitCode = 1
@@ -1161,36 +1039,6 @@ test('verify gate: nothing runs until the person allows the exact command; a pas
   await $.prompt.submit(human('and the next part'))
   expect(sent.at(-1)!.context.some(c => c.startsWith('Command Deck verify failed'))).toBe(false)
   await ui.unmount()
-})
-
-test('fresh-eyes review: only a risky plan that changes code gets the step, and the plan then says how to run it', () => {
-  const plan = (titles: string[], tier: 'haiku' | 'sonnet' | 'opus' = 'sonnet', code = true) => ({ isClear: true, questions: [], prompt: 'p', code, tasks: titles.map(title => ({ title, tier, why: '', parallel: false })) })
-  expect(L.isRiskyPlan(plan(['Rename label', 'Fix padding']))).toBe(false)
-  expect(L.isRiskyPlan(plan(['a', 'b', 'c', 'd', 'e']))).toBe(true) // big
-  expect(L.isRiskyPlan(plan(['Find the cause'], 'opus'))).toBe(true) // hard
-  expect(L.isRiskyPlan(plan(['Add delete account endpoint']))).toBe(true) // costly to get wrong
-  expect(L.isRiskyPlan(plan(['a', 'b', 'c', 'd', 'e'], 'sonnet', false))).toBe(false) // no code: nothing to review
-  const risky = plan(['Add delete account endpoint', 'Wire the button'])
-  expect(L.withReviewTask(risky.tasks, risky).map(t => t.title)).toEqual(['Add delete account endpoint', 'Wire the button', L.REVIEW_TITLE])
-  expect(L.withReviewTask(risky.tasks, risky, false).length).toBe(2) // switched off
-  const small = plan(['Rename label'])
-  expect(L.withReviewTask(small.tasks, small).length).toBe(1)
-  const asked = plan(['Review the auth changes'])
-  expect(L.withReviewTask(asked.tasks, asked).length).toBe(1) // the plan already is a review
-  // the review comes after the work and before the smoke test
-  const steps = L.withSmokeTask(L.withReviewTask(risky.tasks, risky), true)
-  expect(steps.map(t => t.title).slice(-2)).toEqual([L.REVIEW_TITLE, L.SMOKE_TITLE])
-  const told = L.planContext(risky, { added: steps.slice(risky.tasks.length) })
-  expect(told).toContain(L.REVIEW_HOW)
-  expect(told).toContain(`3. [Sonnet] ${L.REVIEW_TITLE}`)
-  // the steps the deck adds are listed, but a one-step plan does not grow a final pass because of them
-  expect(L.planContext(small, { added: [{ title: L.SMOKE_TITLE, tier: 'haiku', parallel: false }] })).not.toContain('Final pass')
-  expect(L.planContext(small)).not.toContain('Fresh-eyes')
-  expect(L.withSmokeTask(small.tasks, true, true).at(-1)!.title).toBe(L.SMOKE_TITLE_UNITY)
-  expect(L.PLANNER_SYSTEM).toContain('Write failing test for <the bug>')
-  // a snippet pasted into the chat has no file to edit: it is answered, not planned, and the answer carries no board lines
-  expect(L.PLANNER_SYSTEM).toContain('Code pasted into the message with no file named')
-  expect(L.HOUSE_SECTION).toContain('end a reply that changed files with a line')
 })
 
 test('Unity rules: the core always rides, a topic pack only when the work names it, and all of them add up to the full set', () => {
@@ -1530,31 +1378,6 @@ test('corrections: a typed correction is only offered as a rule; Save shows the 
   await ui.unmount()
 })
 
-test('plan review and goal: a risky plan starts with a plan review numbered 0, and a brief that says when it is done offers the goal', () => {
-  const plan = (titles: string[], tier: 'haiku' | 'sonnet' | 'opus' = 'sonnet', code = true) => ({ isClear: true, questions: [], prompt: 'p', code, tasks: titles.map(title => ({ title, tier, why: '', parallel: false })) })
-  const risky = plan(['Add delete account endpoint', 'Wire the button'])
-  expect(L.planReviewSteps(risky).map(t => t.title)).toEqual([L.PLAN_REVIEW_TITLE])
-  expect(L.planReviewSteps(risky, false)).toEqual([]) // switched off
-  expect(L.planReviewSteps(plan(['Rename label']))).toEqual([]) // small
-  expect(L.planReviewSteps(plan(['a', 'b', 'c', 'd', 'e'], 'sonnet', false))).toEqual([]) // no code
-  expect(L.planReviewSteps(plan(['Plan review of the auth design', 'Add token check']))).toEqual([]) // the plan already has one
-  const told = L.planContext(risky, { first: L.planReviewSteps(risky), added: [{ title: L.REVIEW_TITLE, tier: 'sonnet', parallel: false }] })
-  expect(told).toContain(`0. [Sonnet] ${L.PLAN_REVIEW_TITLE}`)
-  expect(told).toContain('1. [Sonnet] Add delete account endpoint') // the plan's own numbers hold
-  expect(told).toContain(`3. [Sonnet] ${L.REVIEW_TITLE}`)
-  expect(told).toContain(L.PLAN_REVIEW_HOW)
-  expect(L.planContext(risky)).not.toContain('Plan review')
-  // both reviews on one plan: the plan review does not pass for the diff review
-  expect(L.withReviewTask(risky.tasks, risky).at(-1)!.title).toBe(L.REVIEW_TITLE)
-  expect(L.doneWhen('Goal: show version. Constraints: small. Done when: tests green, validate green. Verify: run tests.')).toBe('tests green, validate green.')
-  expect(L.doneWhen('Goal: x. Definition of done: title shows v1.7.0')).toBe('title shows v1.7.0')
-  expect(L.doneWhen('Goal: rename the label')).toBe('')
-  expect(L.doneWhen('Not done: the old screen. Goal: x')).toBe('') // a bare "done:" is not a condition
-  expect(L.doneWhen('Done when: clear')).toBe('') // one word is no condition (and could read as a subcommand)
-  expect(L.doneWhen('Done when:\n- tests pass\n- lint clean\n\nOut of scope: the server')).toBe('- tests pass - lint clean')
-  expect(L.doneWhen('')).toBe('')
-})
-
 test('compaction: the summary is told what to keep unless the person said, and file rules are given again afterwards', async ($, on) => {
   boot(on, { 'rules-ts.md': 'Use named exports only.' })
   mock.store(on, { 'deck.tasks.s1': [card(1, 'Fix the relay timeout'), card(2, 'Old work', 'done')] })
@@ -1590,7 +1413,6 @@ test('Unity rules: the editor version is pinned, a scene or prefab step reads ba
   expect(versioned).not.toContain('Read back after write')
   expect(G.unityRules('Move the seat prefab anchors')).toContain('Read back after write')
   expect(G.unityRules('Change gameplay of the 29 Mini mode')).toContain('Play check')
-  expect(L.planContext({ isClear: true, questions: [], prompt: 'p', csharp: true, tasks: [{ title: 'Fix score', tier: 'sonnet', why: '', parallel: false }] }, { unity: true, unityVersion: '6000.3.28f1' })).toContain('Unity 6000.3.28f1')
 })
 
 test('dead weight: idle skills and servers are left out when a chat starts, never on less than the set days of watching; a call, a name in the first message or Put back brings one back', async ($, on) => {
@@ -1684,22 +1506,6 @@ test('dead weight: idle skills and servers are left out when a chat starts, neve
   expect(await isBehindSearch('mcp__easel__chart')).toBe(false)
 })
 
-test('planner context: the person\'s rules and memory ride in the planner prompt, cut to size', () => {
-  const known = L.plannerKnown([
-    { label: 'AutoMem: MEMORY.md', text: '- User always uses Gemini/ChatGPT for images and UI mockups' },
-    { label: 'Command Deck conventions', text: '   ' },
-    { label: 'Project: CLAUDE.md', text: 'x'.repeat(20000) },
-  ])
-  expect(known).toContain('[AutoMem: MEMORY.md]\n- User always uses Gemini/ChatGPT')
-  expect(known).not.toContain('conventions') // an empty file is left out
-  expect(known.length).toBeLessThan(14001)
-  const p = L.plannerPrompt('redo the lobby art', [], [], [], 0, known)
-  expect(p).toContain('Known about this person and project')
-  expect(p).toContain('Gemini/ChatGPT')
-  expect(L.plannerPrompt('redo the lobby art', [])).not.toContain('Known about')
-  expect(L.PLANNER_SYSTEM).toContain('never write that it cannot be used')
-})
-
 test('learn rules: a stated habit is offered like a correction', () => {
   expect(L.isCorrection('I always use Gemini or ChatGPT for images and UI mockups')).toBe(true)
   expect(L.isCorrection('Keep in mind the relay runs on port 5080')).toBe(true)
@@ -1771,7 +1577,6 @@ test('carry on: open cards and a go verdict send the next step; a stop after tha
   expect(files[notes]).toContain('## Step 3')
 })
 
-
 test('carry on: an answer that waits on the person sends nothing and leaves no notes file', async ($, on) => {
   mock.clock(on, { now: 1_791_868_793_562 })
   mock.store(on, { 'deck.tasks.s1': [card(1, 'Add pause button')] })
@@ -1824,43 +1629,11 @@ test('board judge: a plan the answer did not follow is dropped, and the work the
   const ui = await $.ui.mount({ plugin: 'command-deck', surface: 'terminal', component: 'Pane', props: {}, requestId: 'command-deck' } as any)
   const all = (await ui.findAll({ type: 'Text' })).map(x => x.text).join(' | ')
   await ui.unmount()
-  expect(all).toContain('TODO 1')
-  expect(all).toContain('Run LobbyRewardsShownTests')
+  expect(all).toContain('to-do · 0/1 done')
+  expect(all).toMatch(/□ \| Run LobbyRewardsShownTests \| – \| Find resume-on-launch code path/)
 })
 
-test('planner: it is told the agent\'s tools and the unfinished cards, may not rule a tool out, and must cover every ask', { options: { planner: 1 } }, async ($, on) => {
-  const p = L.plannerPrompt('ask about the suit slot UI in satta pe satta', [], [], [], 1, '', {
-    open: ['Move call announcement off turn text', 'Ask ChatGPT for a Teen Patti redesign'],
-    tools: ['claude-in-chrome', 'unity'],
-  })
-  expect(p).toContain('Tools the agent has (MCP servers): claude-in-chrome, unity')
-  expect(p).toContain('Open cards (unfinished steps of earlier requests):\n- Move call announcement off turn text\n- Ask ChatGPT for a Teen Patti redesign')
-  expect(L.plannerPrompt('rename the label', [])).not.toContain('Open cards')
-  expect(L.plannerPrompt('rename the label', [])).not.toContain('Tools the agent has')
-  expect(L.PLANNER_SYSTEM).toContain('Never write that the agent cannot')
-  expect(L.PLANNER_SYSTEM).toContain('Cover every ask')
-  expect(L.PLANNER_SYSTEM).toContain('Never drop unfinished work')
-  // the plan itself tells the agent which side wins when the planner got its tools wrong
-  expect(L.planContext(sample([['Ask ChatGPT for the redesign', 'sonnet']], false, false), { unity: false })).toContain('cannot see your tools')
-  // only real work that is still open: no finished card, no step the deck adds to every plan by itself
-  expect(L.openForPlanner([card(1, 'Move banner'), card(2, 'Old step', 'done'), card(3, L.SMOKE_TITLE), card(4, L.REVIEW_TITLE), card(5, L.PLAN_REVIEW_TITLE), card(6, 'Ask ChatGPT', 'doing'), card(7, 'Dropped', 'skipped')])).toEqual(['Move banner', 'Ask ChatGPT'])
-  // a typed request while cards are open: the planner call carries them and the agent's servers
-  boot(on, {}, { context: { window: 200000, breakdown: { mcpTools: [{ serverName: 'claude-in-chrome', name: 'navigate', tokens: 100, isLoaded: true }] } } })
-  mock.store(on, { 'deck.tasks.s1': [card(1, 'Move call announcement off turn text'), card(2, L.SMOKE_TITLE)] })
-  let seen = ''
-  on('model.complete', (_: unknown, e: any) => {
-    seen = String(e.prompt)
-    return { value: { isAnswered: true, text: planJson('medium'), usage: {} } } as any
-  })
-  on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }) as any)
-  await $.session.start({ cwd: '/tmp/x', surface: null, isInteractive: false } as any)
-  await $.prompt.submit(human('Ask ChatGPT about the suit slot UI design in satta pe satta'))
-  expect(seen).toContain('Open cards (unfinished steps of earlier requests):\n- Move call announcement off turn text')
-  expect(seen).not.toContain('Smoke test run')
-  expect(seen).toContain('claude-in-chrome')
-})
-
-test('planner off (the default): the message goes as typed with no plan, the board is left alone, and one word sets the effort', async ($, on) => {
+test('a typed message goes as typed with no plan, the board is left alone, and one word sets the effort', async ($, on) => {
   expect(L.parseEffort('high')).toBe('high')
   expect(L.parseEffort('Level: xhigh.')).toBe('xhigh')
   expect(L.parseEffort('no idea')).toBeUndefined()

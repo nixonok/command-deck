@@ -2,9 +2,9 @@
 
 # Command Deck
 
-A Claude Code mod that plans work, sends each task to the cheapest model that can do it, and keeps a live board of usage, git state and handoffs.
+A Claude Code mod that shows what the main model and its subagents are doing as it happens, sends each request at the effort it needs, and keeps usage, git state and handoffs in one pane.
 
-Needs Claude Code 2.1.280 or later (mods, `CLAUDE_CODE_PLUGIN_DIRS`). MIT licensed.
+Needs Claude Code 2.1.289 or later (mods, `CLAUDE_CODE_PLUGIN_DIRS`, `ui.fault`). MIT licensed.
 
 ## Why I built this
 
@@ -20,8 +20,8 @@ I would forget one, and context piled up. I often had no idea how full it was, a
 Command Deck puts it in one pane you can read at a glance:
 
 - context fill, daily token use and estimated savings
-- a plan with each step tagged Haiku, Sonnet or Opus
-- caveman replies, clean code rules and auto-plan, always on
+- the main model, every subagent, each permission check and the session log, live
+- caveman replies and clean code rules, always on
 - a Fresh chat button: writes a handoff, then clears the chat
 - a warning before the cache goes cold, and a keep-warm ping
 
@@ -29,18 +29,15 @@ It is my one-shot attempt to put most of what I know about saving tokens and cos
 
 ## Features
 
-- **Auto-plan.** Each message is checked. Big or vague ones are split into small steps, each tagged Haiku, Sonnet or Opus. Parallel steps are marked `∥`.
-- **Kanban board.** Tasks, status, tokens per task, a history of the last 200 finished tasks that survives `/clear`.
+- **Live view.** The main model (effort, permission mode, requests, time to first token), every subagent as a card with its task, context, output, steps and a running clock (swimlanes on one time axis when there are more than fit), every permission check as a coloured mark with a drill-down, the reviewer's consults, the running turn or the last one's receipt, and a session log. Every figure comes from a real session event. Connectors carry moving packets only while work flows. Ported from [Flightdeck](https://github.com/scasella/claude-flightdeck) by Stephen Casella (MIT), in Command Deck's colours and frames.
+- **To-do list.** Claude's own task list as one slim row a card, with a history of the last 200 finished tasks and agents that survives `/clear`.
 - **Usage and git panel.** Context bar, daily usage, branch, ahead/behind, changed files.
-- **Clean code toggle.** Engineering rules added to every chat. Step-specific rules (bug, feature, refactor, design, perf, security, risky, test) are picked per task and model by plain keywords, with one final review pass at the end. No extra model call.
-- **Planner is off by default (1.9.0).** Claude plans its own work: it has the whole chat, its tools and your images, and a brief written by a cheaper model from a few lines kept getting in its way. The board still fills from Claude's task list and the board judge. Everything below that speaks of the planner's brief, model-tagged steps, plan review or fresh-eyes review applies with `planner` set to 1, or when you run `/command-deck-plan`.
-- **Effort routing.** One cheap call (the planner, when it is on) says how hard each request needs the model to think, and the deck sends that level with the turn: a rename runs at low, a hard bug at your own level. Nothing is added to the prompt and no skill is loaded. Some models pay for their whole cache again when the level changes: the deck watches the requests it sends at a changed level, and after two that were paid for again it leaves that model family alone. Until a family is proven, the level only changes while the context is under 80k tokens, so finding out has a bounded cost.
+- **Clean code rules.** Engineering rules added to every chat. No extra model call.
+- **Effort routing.** One cheap Haiku call says how hard each request needs the model to think, and the deck sends that level with the turn: a rename runs at low, a hard bug at your own level. Nothing is added to the prompt and no skill is loaded. Some models pay for their whole cache again when the level changes: the deck watches the requests it sends at a changed level, and after two that were paid for again it leaves that model family alone. Until a family is proven, the level only changes while the context is under 80k tokens, so finding out has a bounded cost.
 - **Caveman mode.** Short, blunt replies to save output tokens, on in every chat. The rules are part of the deck, so no skill has to be installed or loaded; every typed message carries a one-line reminder (about 20 tokens), because a rule that sits once in the system prompt fades in a long chat. Saying "normal mode" turns it off for the chat.
 - **Graft first.** In a repo Graft has indexed, the deck tells the model to search with Graft, counts Graft's CLI answers as well as its MCP ones, never moves it behind tool search, and adds one short reminder after a plain grep in a turn where Graft sat unused.
 - **Verify gate.** Put your test or build command in `.claude/deck/verify.txt` (or run `/command-deck verify <command>`). After every turn that changes files the deck runs it in the background. A pass costs no tokens; a failure goes back to the model with the end of the output, twice at most per message, so "done" means passing. A command that came from a project file is never run until you allow that exact text in the pane.
-- **Fresh-eyes review.** A plan that is big (5 steps or more), hard (an Opus step) or touches something costly to get wrong (auth, deletes, migrations, payments) gets a step where a Sonnet subagent with no history reads only the diff and hunts bugs.
-- **Plan review.** The same kind of risky plan starts with a step where a subagent reads the brief and the steps before any code is written.
-- **Rules at edit time.** The first edit of a file type gives the model that type's rules once, plan or no plan: your own `.claude/deck/rules-<ext>.md` (for example `rules-ts.md`), and the Unity rules for a script in a Unity project.
+- **Rules at edit time.** The first edit of a file type gives the model that type's rules once: your own `.claude/deck/rules-<ext>.md` (for example `rules-ts.md`), and the Unity rules for a script in a Unity project.
 - **Guards.** `.claude/deck/guards.md` holds one `pattern => reason` per line, for example `git push*--force => Ask first`. The pattern is plain text, with `*` for anything in between, matched without case (never a regular expression). A shell command it matches is refused, and the model reads the reason. A guard can only refuse.
 - **Stuck detector.** The same call failing the same way three times in a row earns one line telling the model to stop and change approach.
 - **Project notes in every chat.** A new chat starts with the newest lasting facts and `.claude/deck/conventions.md` (`/command-deck conventions` has the model scan the project and write it).
@@ -51,31 +48,35 @@ It is my one-shot attempt to put most of what I know about saving tokens and cos
 - **Handoff memory.** Writes a handoff note and starts a fresh chat at a context % you choose, or on a new topic.
 - **Cache guard and keep-warm.** Warns before an expensive cold-cache rewrite and can ping to keep the cache warm.
 - **Smart tool deferral.** Moves MCP servers the work does not need behind tool search.
+- **Save a habit as a rule.** A message that states a habit ("I always use X for Y") gets the same "Save as rule" offer as a correction.
 - **Savings counter.** Estimated tokens and dollars saved per tool (Graft, Caveman, Optimizer, RTK, Ponytail, Graphify). Every tool keeps its row and a plain state: ● on, ◐ installed but not running, ○ not installed.
 - **Carry on.** A big task often stops after a step with the next one plain to see. When a turn ends with open cards, Haiku reads the answer: if nothing waits on you, the deck sends the next step itself (at most `autoContinueMax` for one message you typed). It stops for a question, a blocker, anything that goes live or cannot be undone, save mode, or two steps that closed no card. Each answer is kept in `.claude/deck/run-<time>.md`, and the run ends with one final report: done, checked, not checked, needs you, left.
-- **Planner knows you.** The planner reads your deck rules, project memory, `CLAUDE.md` files and Claude's memory index, so it plans with the tools and habits you already named. It is told the agent's MCP servers and may never write that a tool cannot be used. It also gets the board's unfinished cards, so a new message adds to earlier work instead of wiping it, and it must give every ask in a message a step. A message that states a habit ("I always use X for Y") gets the same "Save as rule" offer as a correction.
-- **Work until done.** When the plan brief says when the work is done, the Plan brief section shows a "Work until done" button. The button hands that line to Claude Code's own `/goal`.
 - **Compaction.** When the chat is compacted, the summary is told to keep the goal, rules, decisions and open tasks. File-type rules are given again on the next edit.
 - **Dead weight.** The deck notes when each skill and MCP server was last called in this project. One that nothing called for 7 days is left out when a chat starts: the skill's line leaves the listing the model reads, the server's tools go behind search. Nothing is uninstalled, a skill still runs when you type it, and a call, or naming it in the chat's first message, brings it back. Nothing is left out before the project was watched for those 7 days. The Dead weight section shows what this chat left out and what sits idle, with Put back and Remove on each row and one Auto-remove switch. A press changes the next chat, not the running one, so the prompt cache holds.
 - **Version in the header.** The pane header shows the running version in gray.
 
 ### The pane
 
-The header holds Fresh chat and Arrange, and one line that reads at a glance: context, limits, cache, effort and cost. Arrange shows the move buttons on every section (and Reset); otherwise a section header holds only its fold button. Minimized, the pane shrinks to that glance line, the board bar and the running card.
+The header holds Fresh chat and Arrange, and one line that reads at a glance: context, limits, cache, effort and cost. Arrange shows the move buttons on every section (and Reset); otherwise a section header holds only its fold button. Minimized, the pane shrinks to the model and whether it works, the to-do bar, the last permission checks, up to three agents with their clocks, the last turn and that glance line.
 
 A bar is a row of cells. Each cell is a box the layout sizes, holding one block glyph, so a bar is always one line and always spans its full width, at any window size and in any font. The pane's column count only decides how many cells a bar has. Every meter has its own colour (5-hour, Week, Context, and each model); for a limit, the percent turns yellow, then red, as it nears the top.
 
 <p align="center"><img src="assets/header.png" alt="Command Deck header with version, Fresh chat, Arrange and the status line" width="420"></p>
 
-The board follows the plan, every subagent and the chat's own task list. Each subagent gets a card (the step its description names, or a new one) that is DOING while it runs and DONE when it returns. The main chat closes a card with `TodoWrite` or `TaskUpdate`, or, where it has no task tools, with a `Done: <title>` line in its reply (`Todo: <title>` adds one, `Skip: <title>` closes one dropped on purpose as skipped, shown grey in DONE). A plan that changes no code (release notes, research) gets no smoke test card. DOING means work is live: a card the main chat only touched goes back to TODO when its turn ends. When an answer leaves cards in TODO without those lines, a small Haiku call reads the answer and closes the ones it says are done or dropped; cards it is unsure of stay open.
+The live sections sit in the same frames as the rest, fold and move like them, and take no room while they have nothing to show:
 
-Above the lanes a bar shows the whole board: one colored stretch per card, in the same color as the mark on that card's row. Done is solid, the running stretch shimmers (a highlight sweeps across it; held lit with `reducedMotion`), a failed card is red, skipped cards are left out, and the percent warms from red to green.
+| Section | Shows |
+|---|---|
+| **Main** | the model, working or idle, the effort level sent, the permission mode, the request count, the last request's time to first token, compactions |
+| **Board** | every subagent as a card in its own colour: the task, its type and model, live context and output tokens, steps, a running clock, `max_tokens` in red. More agents than fit side by side become swimlanes on one time axis; the desktop app also draws that axis as a picture. Model loops no card claims (workflow agents, compactions, forks) are counted under them. Then the to-do list |
+| **Gate** | one mark per permission check: green allowed by a rule, blue decided by you or the auto-mode classifier and then run, yellow pending, red ✗ denied, dim when made inside a subagent. Totals, and the last five checks per tool family, credentials masked |
+| **Reviewer** | consults of an `advisor` or `architect` agent or server tool on a timeline, whether one is running, the moment each fell at (inferred), and the first line of the advice |
+| **Turn** | the running turn with its clock, edits and errors, or the last one's receipt: duration, agents, edits, errors, cost added |
+| **Session log** | prompts, spawns, completions, consults, edits, errors and denials; only one agent's lines while you view its transcript |
 
-<p align="center"><img src="assets/board.png" alt="Board with its progress bar and done cards, each tagged Haiku or Sonnet" width="420"></p>
+Focus the pane (`ctrl+x tab` in a terminal), then `1`, `2`, … open an agent's card (its full task, last three tool calls, the start of its answer) and `f`, `s`, `o` open the gate's file, shell and other rows. `/clear` starts the live sections over with the conversation. The live view only watches: it never denies, rewrites or delays a tool call, a prompt or a subagent.
 
-The Plan brief section shows the brief the planner wrote for the request: the goal, and when the work counts as done.
-
-<p align="center"><img src="assets/plan.png" alt="Plan brief with goal, definition of done and the Work until done button" width="420"></p>
+The to-do list follows the chat's own task list. The main chat closes a to-do with `TodoWrite` or `TaskUpdate`, or, where it has no task tools, with a `Done: <title>` line in its reply (`Todo: <title>` adds one, `Skip: <title>` closes one dropped on purpose). A subagent whose description names an open to-do works that to-do: it is Doing while the agent runs and done when it returns. Any other subagent has its live card only, and joins the history when it ends. Above the rows a bar shows the whole list: one coloured stretch per to-do, in the same colour as its mark; a failed one is red, skipped ones are left out, and the percent warms from red to green.
 
 Usage shows the 5-hour and weekly limits, the context bar and the cache state. `contextBreakdown` splits the context bar by what fills it. Models today has a row for Haiku, Sonnet and Opus, and for Fable once it has tokens.
 
@@ -131,9 +132,7 @@ After any install, run `/reload-plugins` (or start a new chat). The pane opens b
 
 | Command | What it does |
 |---|---|
-| `/command-deck` | Open the board |
-| `/command-deck-plan <what you want>` | Sharpen a request, ask what is unclear, split it into tasks per model |
-| `/command-deck run` | Run the open tasks, each on its own model |
+| `/command-deck` | Open the pane |
 | `/command-deck fresh` | Handoff, then a new chat |
 | `/command-deck verify [command]` | Set the verify command (and allow it) · with no command, run the check now |
 | `/command-deck conventions` | Have the model scan the project and write `.claude/deck/conventions.md` |
@@ -142,7 +141,7 @@ After any install, run `/reload-plugins` (or start a new chat). The pane opens b
 | `/command-deck warm [on\|off] [hours]` | Keep the prompt cache warm |
 | `/command-deck tools [on\|off]` | Smart MCP tool deferral |
 
-Clean code rules and auto-plan are always on. Caveman and effort routing are on by default (`caveman`, `autoEffort`). To pick the effort for one message yourself, say it in the message: `effort: high`, or `max effort`. The pane header has Fresh chat (writes a handoff, then clears the chat) and Arrange.
+Clean code rules are always on. Caveman and effort routing are on by default (`caveman`, `autoEffort`). To pick the effort for one message yourself, say it in the message: `effort: high`, or `max effort`. The pane header has Fresh chat (writes a handoff, then clears the chat) and Arrange.
 
 ## How clean code picks rules
 
@@ -168,9 +167,6 @@ Change a value in any of these ways:
 | `autoCompactPct` | 0 | Compact at this context % when handoff is off. |
 | `autoFresh` | 1 | Move to a new chat when a long chat starts a new topic. |
 | `handoffTurns` | 12 | Suggest a handoff after this many prompts. |
-| `plannerChatMessages` | 5 | Latest chat messages the planner reads. 0 sends none. |
-| `plannerChatChars` | 500 | Characters kept per message sent to the planner. |
-| `planner` | 0 | 1: a Haiku planner rewrites each message into a brief with model-tagged steps that ride with it. 0: Claude plans its own work, the board follows its task list and the judge, and one cheap call picks the effort level. `/command-deck-plan` plans on demand either way. |
 | `judgeBoard` | 1 | After each answer, Haiku closes the TODO cards the answer settles, drops the cards of a plan the answer did not follow, and adds up to 3 cards for work the answer says is left. 0 is off. |
 | `autoStart` | 1 | Open the pane in every new chat. |
 | `caveman` | 1 | Short blunt replies in every chat. 0 is off. |
@@ -187,7 +183,7 @@ Change a value in any of these ways:
 | `deadWeightPrune` | 1 | Leave idle skills and MCP servers out of new chats by itself. 0 only lists them; what you remove by hand is still left out. |
 | `deadWeightDays` | 7 | Days a skill or MCP server must go uncalled in this project to count as dead weight. Also how long a project is watched before anything is left out. |
 | `saveModePct` | 80 | Past this percent of the 5-hour or weekly limit, effort routing sends nothing above medium. 0 is off. |
-| `reducedMotion` | 0 | 1 holds the Doing-card bots still (terminals have no reduced-motion setting). |
+| `reducedMotion` | 0 | 1 keeps the connectors still (terminals have no reduced-motion setting). |
 | `coldGuard` | 1 | 0 off, 1 warn, 2 also hold the first send. |
 | `cacheTtlMin` | 60 | Prompt cache lifetime. Use 5 for API-key billing. |
 | `coldMinTokens` | 50000 | Below this context size the guard does nothing. |
@@ -204,12 +200,16 @@ Source is plain TypeScript. Edit, then `/reload-plugins`.
 | File | Holds |
 |---|---|
 | `hooks/register.tsx` | Commands, hooks, the pane and its buttons |
-| `hooks/lib.ts` | Pure logic: planner prompt, handoff text, defaults, tips |
-| `hooks/guidelines.ts` | Clean code core, tagged sections and the keyword picker |
+| `hooks/lib.ts` | Pure logic: handoff text, to-do rules, defaults, tips |
+| `hooks/flight.ts` | Pure logic of the live view: reducers, formatting, layout math, credential masking |
+| `hooks/watch.ts` | The live view's state and what each session event does to it |
+| `hooks/panels.tsx` | The live view's drawings, one per section |
+| `hooks/rail.tsx`, `hooks/elapsed.tsx` | Surface modules: the moving connector and the ticking clock, which redraw only themselves |
+| `hooks/guidelines.ts` | Clean code core and the Unity rule packs |
 | `hooks/deck.test.ts` | Tests |
 | `.claude-plugin/plugin.json` | Name, version, settings |
 
-To change the clean code rules, edit `CORE` and `SECTIONS` in `hooks/guidelines.ts`. A section is an id, a keyword regex, the lowest model tier that gets it, and its text.
+To change the clean code rules, edit `CORE` in `hooks/guidelines.ts`.
 
 Or just ask Claude: *"in the command-deck folder, add a database section to guidelines.ts"*. Then check your work:
 
@@ -237,10 +237,11 @@ Command Deck is a mod, so it uses powers a plain skill does not. Each one, and w
 - **Writes files.** Only under `.claude/deck/` in the project (rules, memory, handoffs, progress notes, history, tip files, and `conventions.md` when you run `/command-deck conventions` or keep a rule from a correction). The paths are fixed text in `hooks/register.tsx`. It never edits build, start-up, settings or instruction files.
 - **Starts programs.** Your verify command, through `/bin/sh -c`, after a turn that changed files: only the first line of `.claude/deck/verify.txt`, and only once you allowed that exact text for that project (the allowance is kept outside the repo, so a cloned project cannot run anything). `git` (status and refs for the git panel), `rtk` (`gain` and `verify`, only to show the RTK savings row; absent means the row says Not Installed), and `open` / `xdg-open` / `explorer` to show the `.claude/deck/` folder. Apart from the verify command, each command is fixed text; nothing from the chat is run as a command.
 - **Reads the conversation, sends nothing out.** It reads chat and usage data to fill the board and savings. It sends no data to any server of its own; the only model calls are the ones Claude Code makes (including the Haiku agents below).
-- **Starts agents.** The planner and the board judge run as Haiku agents. They get the user's request, up to `plannerChatMessages` recent messages (each cut to `plannerChatChars` characters) and the task titles. The planner also gets your deck rules, project memory and the instruction and memory files the chat itself loaded (cut to 14,000 characters). The carry-on judge gets the last answer and the open card titles.
-- **Submits prompts.** The plan, a handoff, a new-topic message, a failed verify check, a carry-on step and the final report request are submitted into the chat as the user's own prompt, so the user sees them. Nothing is hidden.
+- **Makes small model calls.** The effort call gets the user's request and up to 5 recent messages (each cut to 500 characters). The board judge and the carry-on judge get the last answer and the open to-do titles. All run on Haiku.
+- **Watches every tool call and permission check.** For the live view it keeps short summaries in session state, which ends with the session: a tool name plus a path or command, the first 70 characters of each prompt, an agent's task and the start of its answer, the reviewer's advice, all with credentials masked. None of it is written to a file or sent anywhere.
+- **Submits prompts.** A handoff, a new-topic message, a failed verify check, a carry-on step and the final report request are submitted into the chat as the user's own prompt, so the user sees them. Nothing is hidden.
 - **Runs `/clear`.** Fresh chat and the new-topic move write a handoff file first and then clear the chat. The new-topic move can be turned off in the plugin options (`autoFresh`); the threshold is `autoFreshPct`.
-- **Changes the turn's effort.** With `autoEffort` on, the `turn.step` hook sends the main chat's requests at the level the planner picked (never above your own level unless `autoEffort` is 2). It never changes the main chat's model.
+- **Changes the turn's effort.** With `autoEffort` on, the `turn.step` hook sends the main chat's requests at the level picked for the request (never above your own level unless `autoEffort` is 2). It never changes the main chat's model.
 - **Adds a reminder after a tool result.** In a Graft-indexed repo, at most one line per turn and three per chat, after a plain grep.
 - **Refuses tool calls.** A shell command matching a line of the project's `guards.md`, and a C# edit while the Unity editor plays. Nothing else is refused.
 - **Calls tools itself.** Unity MCP tools, only in a Unity project: two read-only ones (`unity_editor_state`, `unity_get_compilation_errors`) to check Play mode and compile errors, and `unity_execute_menu_item` to ask the editor to refresh after a C# edit.
@@ -268,3 +269,5 @@ Command Deck was built in one sitting, so there are rough edges. Feedback, corre
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+The live view (`hooks/flight.ts`, `watch.ts`, `panels.tsx`, `rail.tsx`, `elapsed.tsx`) is ported from [Flightdeck](https://github.com/scasella/claude-flightdeck), © 2026 Stephen Casella, MIT: [LICENSES/flightdeck-MIT.txt](LICENSES/flightdeck-MIT.txt).
