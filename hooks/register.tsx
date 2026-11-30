@@ -208,8 +208,31 @@ async function answerVerify($: any, shown: string, isYes: boolean) {
 // misses in a row and the deck stops asking for this chat (no Unity MCP here); any answer starts the count again, so
 // one dropped call while Unity reloads its scripts turns nothing off.
 // `isCounted` false is for a call made while the editor may be reloading its scripts: silence then is expected.
+// with several editors open, a call without a port reaches whichever editor the MCP picks; the deck asks its own
+// project's editor, found once by matching the project path each editor reports
+let unityPort: number | null = null
+let isUnityPortSearched = false
+async function findUnityPort($: any): Promise<void> {
+  if (isUnityPortSearched) return
+  isUnityPortSearched = true
+  const root = String(await $.session.root()).replace(/\/$/, '')
+  for (const port of L.UNITY_PORTS) {
+    try {
+      const r = (await Promise.race([$.tool.call({ tool: L.UNITY_STATE_TOOL, port }), $.clock.sleep(1500).then(() => null)])) as { text?: string } | null
+      if (r && typeof r.text === 'string' && L.unityProjectOf(r.text) === root) {
+        unityPort = port
+        return
+      }
+    } catch {
+      /* no editor on this port */
+    }
+  }
+}
+
 async function askUnity($: any, input: Record<string, unknown>, waitMs: number, isCounted = true): Promise<string | null> {
   if (unityMisses >= 3) return null
+  await findUnityPort($)
+  if (unityPort !== null && input.port === undefined) input = { ...input, port: unityPort }
   try {
     const r = (await Promise.race([$.tool.call(input), $.clock.sleep(waitMs).then(() => null)])) as { deny?: unknown; text?: string } | null
     if (!r || r.deny || typeof r.text !== 'string') throw new Error('no answer')

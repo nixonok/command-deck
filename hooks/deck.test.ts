@@ -1892,3 +1892,10 @@ test('board: each chat keeps its own board; another chat\'s cards and the old sh
   expect(kept['deck.tasks.stale']).toBeUndefined()
   expect(Object.keys(kept['deck.sessions'] as object).sort()).toEqual(['other', 's1'])
 })
+
+test('unity: the deck tells its own editor by the project path in the state answer', () => {
+  const answer = JSON.stringify({ success: true, data: { isPlaying: true, projectPath: '/Users/a/Royale/' } })
+  expect(L.unityProjectOf(answer)).toBe('/Users/a/Royale')
+  expect(L.unityProjectOf('not json')).toBe('')
+  expect(L.UNITY_PORTS[0]).toBe(7890)
+})

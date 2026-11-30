@@ -986,6 +986,10 @@ const dataOf = (text: unknown): Record<string, unknown> | null => {
     return null
   }
 }
+/** The project folder an editor's state answer names ('' when it names none), so the deck can tell its own editor from another one. */
+export const unityProjectOf = (text: unknown): string => String(dataOf(text)?.projectPath ?? '').replace(/\/$/, '')
+/** Ports the Unity MCP bridge uses, one per open editor. */
+export const UNITY_PORTS = [7890, 7891, 7892, 7893, 7894, 7895, 7896, 7897, 7898, 7899]
 /** True only when the editor's own answer says it is in Play mode; an answer that cannot be read is not Play. */
 export const unityIsPlaying = (text: unknown): boolean => dataOf(text)?.isPlaying === true
 /** The compile check's answer: still compiling, or the errors as text ('' when there are none or the answer cannot be read). */
