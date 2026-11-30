@@ -81,7 +81,7 @@ Usage shows the 5-hour and weekly limits, the context bar and the cache state. `
 
 <p align="center"><img src="assets/usage.png" alt="Usage panel with limits, context, cache and effort, and the Models today panel" width="420"></p>
 
-The savings counter estimates what Graft, the optimizer, Graphify, Ponytail, caveman mode and Command Deck itself kept out of the context. The Deck row is Command Deck's own part (routing, fresh chats, keep-warm, smart tools). The last row is the total of every row above, an educated guess like the rows it adds up.
+The savings counter estimates what Graft, the optimizer, Graphify, Ponytail, caveman mode and Command Deck itself kept out of the context. The Deck row is Command Deck's own part (routing, fresh chats, keep-warm, smart tools). Routing counts a Haiku subagent's price gap less what its first request billed to set it up, so a subagent smaller than its setup shows as a loss. The last row is the total of every row above, an educated guess like the rows it adds up.
 
 <p align="center"><img src="assets/savings.png" alt="Token saved today panel with estimated tokens and dollars per source" width="420"></p>
 

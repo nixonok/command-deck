@@ -1,6 +1,6 @@
 {
   "name": "command-deck",
-  "version": "1.9.3",
+  "version": "1.9.4",
   "icon": "./.claude-plugin/icon.png",
   "description": "Plan with the right model and effort per task, verify gate, Unity compile gate, kanban board, usage and git panel, caveman mode, handoff and project memory.",
   "types": "./types/index.d.ts",
@@ -206,7 +206,7 @@
     "routingSaveRatio": {
       "type": "number",
       "title": "Routing saving ratio",
-      "description": "Share of a Haiku task's tokens counted as saved against running it on Sonnet (price gap).",
+      "description": "Share of a Haiku task's tokens counted as saved against running it on Sonnet (price gap). The subagent's setup tokens are then taken off.",
       "default": 0.67
     },
     "plannerChatMessages": {

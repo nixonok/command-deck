@@ -702,7 +702,8 @@ async function addUsage($: any, model: string | undefined, usage: L.ModelUsageLi
 }
 
 async function addSaving(key: keyof Savings, n: number, $: any) {
-  if (!(n > 0)) return
+  // below zero is kept: a subagent smaller than its own setup is a loss, and the figure says so
+  if (!Number.isFinite(n) || n === 0) return
   const day = L.dayKey(await $.clock.now())
   const rolled = Boolean(savingsDay) && day !== savingsDay
   await update($, savingsA, (s: Savings) => ({ ...(rolled ? L.ZERO_SAVINGS : s), [key]: (rolled ? 0 : s[key]) + n }))
@@ -1210,6 +1211,8 @@ let isAutoBoard = false
 // it returns. The main agent's first tool call guesses a card into Doing only for that turn. Only proof closes a main
 // card: the model's own task list, or a `Done:` line in its reply. So Doing means work is live right now.
 const agentTask = new Map<string, number>()
+// what each running subagent's first request billed: its setup, taken off the routing saving when it ends
+const agentSetup = new Map<string, number>()
 let mainTask: number | null = null
 // the model's own task ids (TaskCreate / TaskUpdate) and the card title each one stands for
 const modelTasks = new Map<string, string>()
@@ -1674,6 +1677,8 @@ export const register: Register = (on, options) => {
       isJudged = false
     }
     const r = yield* next(level ? { ...e, effort: level } : e)
+    const agent = (e as { agentId?: string }).agentId
+    if (agent && r?.usage && !agentSetup.has(agent)) agentSetup.set(agent, L.setupBilled(r.usage))
     const trust = L.nextTrust(effortTrust[family], isJudged ? L.effortVerdict(r?.usage) : undefined)
     if (trust !== effortTrust[family]) {
       effortTrust = { ...effortTrust, [family]: trust }
@@ -1903,10 +1908,11 @@ export const register: Register = (on, options) => {
     }
     await addUsage($, usage?.model, usage)
     if (e.agentId && usage && L.modelBucket(usage.model) === 'Haiku') {
-      // work the planner routed to Haiku instead of Sonnet: the real tokens times the price gap (an assumption, set in options)
-      await addSaving('routing', Math.round(L.billed(usage) * opt('routingSaveRatio', 0.67)), $)
+      // work routed to Haiku instead of Sonnet: the price gap (an assumption, set in options) on the real tokens, less the setup
+      await addSaving('routing', L.routingSaved(L.billed(usage), agentSetup.get(e.agentId) ?? 0, opt('routingSaveRatio', 0.67)), $)
     }
     if (e.agentId) {
+      agentSetup.delete(e.agentId)
       const done: Done = { answer: e.answer ?? '', tokens: usage ? L.billed(usage) : 0 }
       completions.set(e.agentId, done)
       waiters.get(e.agentId)?.(done)

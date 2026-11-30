@@ -171,6 +171,12 @@ export function billed(u: ModelUsageLike): number {
   return (u.input_tokens ?? 0) + (u.output_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0)
 }
 
+/** What a subagent's first request bills before any work: its system text, tool list and brief, which the main chat never pays. */
+export const setupBilled = (u: ModelUsageLike): number => (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0)
+
+/** Tokens a Haiku subagent saved against the main chat doing the same work: the price gap on all it billed, less its setup. Below zero when the job was smaller than the setup. */
+export const routingSaved = (billedAll: number, setup: number, ratio: number): number => Math.round(billedAll * ratio - setup)
+
 export function shares(map: Record<string, number>): { name: ModelBucket; pct: number; tokens: number }[] {
   const names: ModelBucket[] = ['Haiku', 'Sonnet', 'Opus', 'Fable', 'Other']
   const total = names.reduce((sum, n) => sum + (map[n] ?? 0), 0)
@@ -290,6 +296,7 @@ export function gradientAt(t: number): string {
 }
 
 export function compact(n: number): string {
+  if (n < 0) return `-${compact(-n)}`
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
   if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 10_000 ? 0 : 1)}k`
   return String(Math.round(n))
@@ -485,7 +492,7 @@ export function planContext(plan: Plan, opts: { unity?: boolean; unityVersion?: 
     `Brief: ${plan.prompt}`,
     'Steps:',
     ...steps,
-    'How to run it: do Sonnet and Opus steps yourself. Each [Haiku] step goes to its own subagent with model "haiku", given only its title, the exact spot to change and its done condition, no project history. Start the ∥ Haiku steps together only when they edit different files; steps on one file run in order. Read-heavy search goes to an Explore subagent; long builds and tests run in the background. Check each subagent edit before the next step. Report which steps ran on Haiku, which ran in parallel and any failure. Board: give each subagent its step title word for word as its description; log your own steps with TodoWrite (or TaskCreate/TaskUpdate) under the same titles, or, without those tools, end the reply with `Done: <step title>` for each step verified and `Skip: <step title>` for each step dropped on purpose.',
+    'How to run it: do the steps yourself, a lone [Haiku] step too. Only ∥ Haiku steps that edit different files go to subagents with model "haiku", started together, each given only its title, the exact spot to change and its done condition, no project history; steps on one file run in order, here. Search that would read many files goes to an Explore subagent; long builds and tests run in the background. Check each subagent edit before the next step. Report which steps ran on Haiku, which ran in parallel and any failure. Board: give each subagent its step title word for word as its description; log your own steps with TodoWrite (or TaskCreate/TaskUpdate) under the same titles, or, without those tools, end the reply with `Done: <step title>` for each step verified and `Skip: <step title>` for each step dropped on purpose.',
     ...(opts.unity && plan.csharp !== false ? [unityRules(plan.tasks.map(t => `${t.title} ${t.why}`).join(' '), opts.unityVersion)] : []),
     ...(first.some(t => t.title === PLAN_REVIEW_TITLE) ? [PLAN_REVIEW_HOW] : []),
     ...(added.some(t => t.title === REVIEW_TITLE) ? [REVIEW_HOW] : []),
@@ -494,7 +501,7 @@ export function planContext(plan: Plan, opts: { unity?: boolean; unityVersion?: 
   ].join('\n')
 }
 
-export const HOUSE_SECTION = `Command Deck is active. Keep the main context small: send read-heavy exploration to an Explore subagent (it runs on Haiku), give precise mechanical edits to Haiku subagents (several at once when they touch different files), run long builds, tests and checks in the background, and keep replies short. Wait for every background subagent before the final answer; never redo work one was given. Keep the board true: every subagent becomes a card named by its description, so give each a clear one. New work you plan and work you finish yourself goes on the board through TodoWrite or TaskCreate/TaskUpdate; without those tools, end a reply that changed files with a line "Todo: <title>" for each new task, "Done: <title>" for each task verified done and "Skip: <title>" for each task dropped on purpose, so no card stays in Todo once nothing will work on it.`
+export const HOUSE_SECTION = `Command Deck is active. Work in this chat: a subagent starts cold and returns only a summary. Use one only for independent jobs run together (Haiku for mechanical edits to different files), reading that would flood this chat (Explore) or a fresh-eyes review. Run long builds, tests and checks in the background; keep replies short. Wait for every subagent before the final answer; never redo its work. Every subagent becomes a board card named by its description, so give each a clear one. New work you plan and work you finish yourself goes on the board through TodoWrite or TaskCreate/TaskUpdate; without those tools, end a reply that changed files with a line "Todo: <title>" for each new task, "Done: <title>" for each task verified done and "Skip: <title>" for each task dropped on purpose, so no card stays in Todo once nothing will work on it.`
 
 // rides only in a repo graft has indexed; fixed for the whole chat, so the cached system prompt never changes
 export const GRAFT_LINE = 'Code search in this repo: graft first (`graft ask "<task>" --source` for how or where, `graft grep "<literal>"` for every hit, `graft callers <symbol>` before changing a symbol). Plain grep only for text graft does not index.'

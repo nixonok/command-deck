@@ -710,6 +710,45 @@ test('token saved: each tool reads active, not active or not installed', () => {
   expect(L.toolState('graphify', [], undefined, 40, [])).toBe('active')
 })
 
+test('subagents: the house rule keeps small work in the chat, and the routing saving is net of the setup each subagent pays', async ($, on) => {
+  expect(L.HOUSE_SECTION).toContain('Work in this chat')
+  expect(L.HOUSE_SECTION).toContain('Use one only for independent jobs run together')
+  expect(L.routingSaved(100_000, 20_000, 0.67)).toBe(47_000)
+  expect(L.routingSaved(22_000, 20_000, 0.67)).toBe(-5_260) // smaller than its setup: a loss
+  expect(L.compact(-13_300)).toBe('-13k')
+
+  boot(on)
+  // a store of the test's own, so what the deck saved can be read back
+  const store: Record<string, any> = {}
+  on('store.get', (_: unknown, e: any) => ({ value: store[String(e.key ?? Object.values(e)[0])] }) as any)
+  on('store.set', (_: unknown, e: any) => {
+    store[String(e.key ?? Object.values(e)[0])] = e.value ?? Object.values(e)[1]
+    return { value: undefined } as any
+  })
+  let usage: unknown = null
+  on('turn.step', async function* (_: unknown, e: any) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage }
+  } as any)
+  on('turn.complete', () => ({ text: '' }) as any)
+  await $.session.start({ cwd: '/tmp/x', surface: null, isInteractive: false } as any)
+  const model = 'claude-haiku-5-5'
+  const step = (agentId: string, index: number, u: object) => {
+    usage = { model, ...u }
+    return drain($.turn.step({ turnId: agentId, index, model, effort: 'high', messageCount: 1, agentId } as any))
+  }
+  const routing = () => Object.entries(store).find(([k]) => k.startsWith('deck.savings.'))?.[1]?.routing ?? 0
+
+  // the first request bills the setup; a later one reads it from the cache and counts as work
+  await step('a1', 0, { input_tokens: 500, cache_creation_input_tokens: 19_500, output_tokens: 100 })
+  await step('a1', 1, { input_tokens: 9_000, cache_read_input_tokens: 20_000, output_tokens: 100 })
+  await $.turn.complete({ agentId: 'a1', answer: 'done', usage: { model, input_tokens: 40_000, cache_creation_input_tokens: 50_000, output_tokens: 10_000 } } as any)
+  expect(routing()).toBe(47_000)
+
+  await step('a2', 0, { input_tokens: 500, cache_creation_input_tokens: 19_500, output_tokens: 100 })
+  await $.turn.complete({ agentId: 'a2', answer: 'done', usage: { model, input_tokens: 1_000, cache_creation_input_tokens: 20_000, output_tokens: 1_000 } } as any)
+  expect(routing()).toBe(47_000 - 5_260)
+})
+
 test('token saved: RTK savings come from today in its JSON, its hook from rtk verify', () => {
   const json = JSON.stringify({ daily: [{ date: '2026-10-23', saved_tokens: 27694 }, { date: '2026-10-24', saved_tokens: 19745 }] })
   expect(L.rtkSaved(json, '2026-10-24')).toBe(19745)
