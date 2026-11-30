@@ -215,7 +215,9 @@ let isUnityPortSearched = false
 async function findUnityPort($: any): Promise<void> {
   if (isUnityPortSearched) return
   isUnityPortSearched = true
-  const root = String(await $.session.root()).replace(/\/$/, '')
+  // no root to match against: the plain call still goes out, and this lookup never takes the Unity checks down with it
+  const root = String((await Promise.resolve($.session.root()).catch(() => '')) ?? '').replace(/\/$/, '')
+  if (!root) return
   for (const port of L.UNITY_PORTS) {
     try {
       const r = (await Promise.race([$.tool.call({ tool: L.UNITY_STATE_TOOL, port }), $.clock.sleep(1500).then(() => null)])) as { text?: string } | null
