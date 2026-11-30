@@ -1,6 +1,6 @@
 {
   "name": "command-deck",
-  "version": "1.10.0",
+  "version": "1.10.1",
   "icon": "./.claude-plugin/icon.png",
   "description": "A live view of the main model, its subagents, every permission check and the session log, with effort routing, a verify gate, a Unity compile gate, to-dos, usage and git panels, caveman mode, handoff and project memory.",
   "types": "./types/index.d.ts",

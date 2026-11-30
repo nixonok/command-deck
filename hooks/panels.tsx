@@ -230,6 +230,27 @@ export async function drawLive($: EngineInterface, e: any, o: { room: number; is
   const statusColor = (c: AgentCard) => (c.status === 'failed' ? L.FAILED_COLOR : c.status === 'done' ? C.gate : inkOf(c))
   const glyph = (c: AgentCard) => (c.status === 'running' ? '◐' : c.status === 'done' ? '✓' : c.status === 'failed' ? '✗' : '■')
   const fit = F.cardsFit(w, F.MAX_CARDS)
+  // An agent's real progress: done out of its own task list, warming red → green as the board's own bar does.
+  const pctOf = (c: AgentCard) => {
+    const p = F.listProgress(c)
+    return p ? { ratio: p.done / p.total, text: `${Math.round((p.done / p.total) * 100)}%` } : null
+  }
+  const pctBar = (key: string, c: AgentCard, cells: number) => {
+    const p = pctOf(c)
+    if (!p) return null
+    const on = Math.round(p.ratio * cells)
+    return (
+      <Box key={key} columnGap={1}>
+        <Text>
+          <Text color={inkOf(c)}>{'█'.repeat(on)}</Text>
+          <Text dimColor>{'░'.repeat(cells - on)}</Text>
+        </Text>
+        <Box flexShrink={0}>
+          <Text bold color={L.gradientAt(p.ratio)}>{p.text}</Text>
+        </Box>
+      </Box>
+    )
+  }
   const useLanes = cards.length > fit
   const expanded = cards.find(c => c.id === v.expanded)
   const agentsHead = (
@@ -246,7 +267,8 @@ export async function drawLive($: EngineInterface, e: any, o: { room: number; is
     const shown = cards.slice(-6)
     // A lane is its glyph, a label, the bar and a clock: the label narrows first, then the bar.
     const labelW = Math.min(17, Math.max(7, w - 17))
-    const geo = F.lanes(shown, now, Math.max(4, w - 11 - labelW))
+    const pctW = shown.some(c => pctOf(c)) ? 5 : 0
+    const geo = F.lanes(shown, now, Math.max(4, w - 11 - labelW - pctW))
     return [
       cards.length > shown.length ? <Text key="lanes-earlier" dimColor>{`+${cards.length - shown.length} earlier`}</Text> : null,
       ...shown.map((c, i) => (
@@ -264,6 +286,11 @@ export async function drawLive($: EngineInterface, e: any, o: { room: number; is
               <Text dimColor>{'·'.repeat(geo[i]?.after ?? 0)}</Text>
             </Text>
           </Box>
+          {pctW ? (
+            <Box width={4} flexShrink={0} justifyContent="flex-end">
+              <Text bold color={pctOf(c) ? L.gradientAt(pctOf(c)!.ratio) : undefined}>{pctOf(c)?.text ?? ''}</Text>
+            </Box>
+          ) : null}
           {clock(`lane-clock-${c.id}`, c.spawnedAt, c.endedAt, C.dim)}
         </Box>
       )),
@@ -299,6 +326,7 @@ export async function drawLive($: EngineInterface, e: any, o: { room: number; is
               <Text dimColor wrap="truncate">
                 {c.steps > 0 ? `ctx ${F.kTokens(c.ctx)} · out ${F.kTokens(c.out)} · ${c.steps} st` : 'starting…'}
               </Text>
+              {pctBar(`card-pct-${c.id}`, c, Math.max(1, cardW - 9))}
               <Box columnGap={1}>
                 <Text color={isMaxed ? C.warn : statusColor(c)}>{cardW >= 26 ? `${glyph(c)} ${isMaxed ? 'max_tokens' : c.status}` : glyph(c)}</Text>
                 <Box flexShrink={0}>{clock(`card-clock-${c.id}`, c.spawnedAt, c.endedAt, C.dim)}</Box>

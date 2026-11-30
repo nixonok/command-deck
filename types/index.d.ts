@@ -115,6 +115,8 @@ export type AgentCard = {
   lastStop: string | null
   tools: ToolNote[]
   answer: string
+  /** The agent's own task list (TodoWrite / TaskCreate / TaskUpdate): task key → done. Empty when it keeps none. */
+  list: Record<string, boolean>
 }
 
 /** A model loop whose id matches no card: a workflow agent, a compaction or a memory fork. */

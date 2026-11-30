@@ -48,6 +48,7 @@ export const normalizeCard = (stored: unknown): AgentCard =>
       lastStop: null,
       tools: [],
       answer: '',
+      list: {},
     },
     stored,
   )
@@ -396,6 +397,33 @@ export const piecesThatFit = (pieces: readonly { width: number; lead?: number }[
 export const marksIn = (cells: number, isTerminal: boolean) => (isTerminal ? cells : Math.floor(cells / 1.5))
 
 /** A card's title row: the task in the agent's own words, the type only when there is none. */
+/**
+ * A card after one of the agent's own task-list calls: TodoWrite sends the whole list, TaskCreate one task (its id
+ * from the result), TaskUpdate one status. Completed counts as done; a deleted task leaves the list.
+ */
+export const noteList = (c: AgentCard, tool: string, args: { todos?: unknown; taskId?: unknown; status?: unknown }, result: unknown): AgentCard => {
+  const list = { ...(isObject(c.list) ? c.list : {}) } as Record<string, boolean>
+  if (tool === 'TodoWrite') {
+    if (!Array.isArray(args.todos)) return c
+    return { ...c, list: Object.fromEntries(args.todos.map((t, i) => [`${i}:${String((t as { content?: unknown })?.content ?? '')}`, (t as { status?: unknown })?.status === 'completed'])) }
+  }
+  if (tool === 'TaskCreate') {
+    const r = result as { task?: { id?: unknown }; result?: { task?: { id?: unknown } } } | null
+    list[String(r?.task?.id ?? r?.result?.task?.id ?? Object.keys(list).length + 1)] = false
+  } else if (tool === 'TaskUpdate' && args.taskId !== undefined) {
+    const id = String(args.taskId)
+    if (args.status === 'deleted') delete list[id]
+    else if (typeof args.status === 'string') list[id] = args.status === 'completed'
+  } else return c
+  return { ...c, list }
+}
+
+/** Done and total of an agent's own task list, or null when it keeps none: no list means no real percent. */
+export const listProgress = (c: AgentCard): { done: number; total: number } | null => {
+  const v = Object.values(isObject(c.list) ? c.list : {})
+  return v.length ? { done: v.filter(Boolean).length, total: v.length } : null
+}
+
 export const cardTitle = (c: AgentCard) => c.description || c.type
 
 /** A title split over two rows at a word boundary: `first` cells on row one, `rest` on row two. */

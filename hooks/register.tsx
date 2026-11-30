@@ -1434,7 +1434,8 @@ export const register: Register = (on, options) => {
     // The board follows the model's own task list: TodoWrite sends the whole list with statuses, TaskCreate one new task,
     // TaskUpdate a status change. New titles become cards, and a card moves forward when its task starts or is completed.
     let created: string | undefined
-    if (tool === 'TodoWrite' || tool === 'TaskCreate' || tool === 'TaskUpdate') {
+    // a subagent's own list goes on its live card (watch.ts), not on this chat's to-do list
+    if (agent === 'main' && (tool === 'TodoWrite' || tool === 'TaskCreate' || tool === 'TaskUpdate')) {
       try {
         const now = await $.clock.now()
         const listed = tool === 'TodoWrite' ? args.todos : tool === 'TaskCreate' ? [{ content: args.subject }] : []
@@ -2036,7 +2037,6 @@ export const register: Register = (on, options) => {
         <Text bold wrap="truncate-end">
           to-do <Text dimColor>{`· ${progress.done}/${progress.total} done`}</Text>
         </Text>
-        {progressBar}
         {open.map(todoRow)}
         {closed.length > DONE_SHOWN ? <Text dimColor>{`… ${closed.length - DONE_SHOWN} earlier`}</Text> : null}
         {closed.slice(-DONE_SHOWN).map(todoRow)}
@@ -2048,7 +2048,8 @@ export const register: Register = (on, options) => {
         : null
 
     // ---------------- the live sections: the main loop, the permission gate, the reviewer, the turn and the session log
-    const mainWin = win('◈', 'MAIN', 'cyan', live.main.body, live.main.note, 'MAIN')
+    // the main chat's real progress is its to-do list: done out of total, one stretch per to-do in its colour
+    const mainWin = win('◈', 'MAIN', 'cyan', [live.main.body, tasks.length ? progressBar : null], [live.main.note, tasks.length ? `${progress.done}/${progress.total} done` : ''].filter(Boolean).join(' · '), 'MAIN')
     const gateWin = live.gate ? win('▣', 'GATE', 'green', live.gate.body, live.gate.note, 'GATE') : null
     const architectWin = live.architect ? win('◆', 'REVIEWER', 'magenta', live.architect.body, live.architect.note, 'ARCHITECT') : null
     const turnWin = live.turn ? win('◐', 'TURN', 'cyan', live.turn.body, live.turn.note, 'TURN') : null

@@ -222,7 +222,7 @@ export async function checked($: $, e: { tool_use_id?: string; tool: string; inp
 }
 
 /** A tool call returned, or was refused: settles its pending check, counts edits and errors, notes it on its card. */
-export async function callEnded($: $, e: { tool: string; tool_use_id: string; agentId?: string }, ran: { deny?: unknown; isError?: boolean }) {
+export async function callEnded($: $, e: { tool: string; tool_use_id: string; agentId?: string; todos?: unknown; taskId?: unknown; status?: unknown }, ran: { deny?: unknown; isError?: boolean }) {
   const didRun = ran.deny === undefined
   // Settle this call's pending ask, if it had one; skip the write (and the redraw) otherwise.
   const g0 = await getGate($)
@@ -239,6 +239,10 @@ export async function callEnded($: $, e: { tool: string; tool_use_id: string; ag
     return
   }
   if (e.tool === 'Agent') return
+  if (e.agentId && (e.tool === 'TodoWrite' || e.tool === 'TaskCreate' || e.tool === 'TaskUpdate') && didRun) {
+    const id = e.agentId
+    await editCards($, c => (c.id === id ? F.noteList(c, e.tool, e, ran) : c))
+  }
   const hasFailed = didRun && ran.isError === true
   const isEdit = !hasFailed && didRun && F.EDIT_TOOLS.has(e.tool)
   const t0 = await getTurn($)

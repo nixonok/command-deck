@@ -470,6 +470,7 @@ test('live view: an agent gets its own card, a log line and a history entry, nev
   on('fs.exists', () => ({ value: false }) as any)
   on('agent.spawn', () => ({ agentId: 'a1', model: 'haiku' }) as any)
   on('turn.complete', () => ({ text: '' }) as any)
+  on('tool.call', () => ({ result: {} }) as any)
   await $.session.start({ cwd: '/tmp/x', surface: null, isInteractive: false } as any)
   const board = async () => {
     const ui = await $.ui.mount({ plugin: 'command-deck', surface: 'terminal', component: 'Pane', props: {}, requestId: 'command-deck' } as any)
@@ -484,6 +485,14 @@ test('live view: an agent gets its own card, a log line and a history entry, nev
   expect(running).toMatch(/Find board… \| spawned · Explore/)
   // the to-do list stays the model's own list
   expect(running).toContain('to-do · 0/1 done')
+  expect(running).toContain('MAIN  ')
+  expect(running).toMatch(/MAIN .*0\/1 done/)
+  // a subagent's own task list fills its card's percent, never this chat's to-do list
+  await $.tool.call({ tool: 'TodoWrite', tool_use_id: 't1', agentId: 'a1', todos: [{ content: 'Read hooks', status: 'completed' }, { content: 'Write notes', status: 'pending' }] } as any)
+  const listed = await board()
+  expect(listed).toContain('50%')
+  expect(listed).toContain('to-do · 0/1 done')
+  expect(listed).not.toContain('Write notes')
   await $.turn.complete({ agentId: 'a1', answer: 'found', reason: 'answer', durationMs: 65_000 } as any)
   const ended = await board()
   expect(ended).toContain('BOARD  0 running · 1 agent · 0/1 done')
@@ -542,6 +551,12 @@ test('live view, pure: models read as people say them, secrets are masked, a pen
   const a = { ...F.normalizeCard({}), id: 'a', spawnedAt: 0 + 1, endedAt: 51 }
   const b = { ...F.normalizeCard({}), id: 'b', spawnedAt: 51, endedAt: null }
   expect(F.lanes([a, b], 101, 10)).toEqual([{ id: 'a', before: 0, bar: 5, after: 5 }, { id: 'b', before: 5, bar: 5, after: 0 }])
+  // an agent's percent is its own task list only: none kept, none shown
+  expect(F.listProgress(a)).toBeNull()
+  const made = F.noteList(F.noteList(a, 'TaskCreate', {}, { task: { id: '1' } }), 'TaskCreate', {}, { task: { id: '2' } })
+  expect(F.listProgress(F.noteList(made, 'TaskUpdate', { taskId: '1', status: 'completed' }, {}))).toEqual({ done: 1, total: 2 })
+  expect(F.listProgress(F.noteList(made, 'TaskUpdate', { taskId: '2', status: 'deleted' }, {}))).toEqual({ done: 0, total: 1 })
+  expect(F.listProgress(F.noteList(a, 'TodoWrite', { todos: [{ content: 'x', status: 'completed' }, { content: 'x', status: 'pending' }] }, {}))).toEqual({ done: 1, total: 2 })
   // a resumed agent keeps its card and tallies
   expect(F.addCard([{ ...a, status: 'done', steps: 4 }], { ...a, steps: 0, description: 'again' })).toMatchObject([{ status: 'running', steps: 4, endedAt: null, description: 'again' }])
 })
