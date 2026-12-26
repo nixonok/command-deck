@@ -12,6 +12,10 @@ export type Task = {
   endedAt?: number
   note?: string
   parallel?: boolean
+  /** What an open card waits for (a date, a release, the person). Never sent as work to do until `until` is reached. */
+  later?: string
+  /** The first day (YYYY-MM-DD) a waiting card can be worked on; without it the card waits until its status changes. */
+  until?: string
 }
 
 export type GitInfo = {

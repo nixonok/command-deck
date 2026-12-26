@@ -1,6 +1,6 @@
 {
   "name": "command-deck",
-  "version": "1.10.1",
+  "version": "1.10.2",
   "icon": "./.claude-plugin/icon.png",
   "description": "A live view of the main model, its subagents, every permission check and the session log, with effort routing, a verify gate, a Unity compile gate, to-dos, usage and git panels, caveman mode, handoff and project memory.",
   "types": "./types/index.d.ts",
@@ -50,7 +50,7 @@
     "autoContinue": {
       "type": "number",
       "title": "Carry on by itself while cards are open (1 on, 0 off)",
-      "description": "When a turn ends with open cards and nothing in the answer waits on you, the deck sends the next step itself, keeps each answer in .claude/deck/run-<time>.md and ends the run with one final report. It stops for a question, a blocker, anything that goes live or cannot be undone, save mode, and after autoContinueMax steps.",
+      "description": "When a turn ends with cards that can be worked on now, no background job running and nothing in the answer waiting on you, the deck sends the next step itself and keeps each answer in .claude/deck/run-<time>.md. A run that closed two cards or more ends with one final report. It stops for a question, a blocker, anything that goes live or cannot be undone, a step that closed no card, save mode, and after autoContinueMax steps.",
       "default": 1
     },
     "autoContinueMax": {

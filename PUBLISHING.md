@@ -24,7 +24,7 @@ Share this with anyone:
 /plugin install command-deck@command-deck-market
 ```
 
-Users update with `/plugin marketplace update command-deck-market`, or turn on auto-update in `/plugin` → Marketplaces.
+Users update with `/plugin marketplace update command-deck-market` and `/plugin update command-deck@command-deck-market`, or turn on auto-update in `/plugin` → Marketplaces.
 
 ## 2. Anthropic's plugin directory (claude.ai/directory)
 

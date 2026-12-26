@@ -296,6 +296,14 @@ test('install prompt names each tool, its link and steps; unknown tools are skip
   expect(t).toContain('claude plugin install tokeneconomizer@tokeneconomizer')
   expect(t).not.toContain('Caveman')
   expect(L.installPrompt(['graft', 'graphify'])).toContain('uv tool install graphifyy')
+  // a Claude that never heard of these names must read what each one is, where it lives and how to install it
+  const all = L.installPrompt(['rtk', 'ponytail', 'optimizer'])
+  for (const text of ['https://github.com/rtk-ai/rtk', 'rtk init -g --agent claude', 'claude plugin install ponytail@ponytail', 'token-optimizer@token-optimizer']) expect(all).toContain(text)
+})
+
+test('token optimizer: its server and tools are known by hand-added and plugin names, and no other tool is', () => {
+  for (const name of ['token-optimizer', 'plugin:token-optimizer:token-optimizer', 'mcp__token-optimizer__smart_read', 'mcp__plugin_token-optimizer_token-optimizer__smart_grep']) expect(L.isOptimizerName(name)).toBe(true)
+  for (const name of ['mcp__token-optimizer__wiki_read', 'graft', 'mcp__graft__graft_find_code']) expect(L.isOptimizerName(name)).toBe(false)
 })
 
 test('optional tools: Ponytail and Graphify show only when installed or already counted', () => {
@@ -403,20 +411,20 @@ test('token saved: a Graphify query counts and its row turns live; every tool ke
     await ui.unmount()
     return all + ' || ' + buttons
   }
-  // a missing tool offers an Install button, and two or more missing add Install all (here Graft reads as present)
+  // a missing tool offers an Install button, and two or more missing add Install all (here Graft and the optimizer read as present)
   const first = await rows()
   expect(first).toMatch(/○ \| Graphify/)
-  expect(first.split(' || ')[1]).toMatch(/Install \| Install \| Install all \(2\)/)
+  expect(first.split(' || ')[1]).toMatch(/(Install \| ){4}Install all \(4\)/)
   await $.tool.call({ tool: 'Bash', command: 'graphify install' } as any)
-  expect((await rows()).split(' || ')[1]).toMatch(/Install \| Install/)
+  expect((await rows()).split(' || ')[1]).toMatch(/Install all \(4\)/)
   await $.tool.call({ tool: 'Bash', command: 'graphify query "how does auth work"' } as any)
   const all = await rows()
-  expect(all.split(' || ')[1]).not.toMatch(/Install \| Install/)
+  expect(all.split(' || ')[1]).toMatch(/Install all \(3\)/)
   expect(all).toContain('1.2k')
   expect(all).toMatch(/● \| Graphify \| 1\.2k/)
-  expect(all).toMatch(/○ \| Ponytail \| not installed/)
+  expect(all).toMatch(/○ \| Ponytail \| ●/)
   // rtk is not on this test's PATH (process.run fails), so its row says so
-  expect(all).toMatch(/○ \| RTK \| not installed/)
+  expect(all).toMatch(/○ \| RTK \| ●/)
   // caveman is the deck's own text: on without any skill, and its row never disappears
   expect(all).toMatch(/● \| Caveman \| on/)
 })
@@ -433,14 +441,14 @@ test('board: an agent takes the to-do it names; one that names none takes none a
 
 test('board: Todo and Done lines in a reply add and close cards', () => {
   const marks = L.boardMarks('Fixed it.\nDone: Export PNGs at matched size\n- Todo: Register GA dimensions\n`Done: Ship build 1.0022`\nNot done: nope')
-  expect(marks).toEqual({ todo: ['Register GA dimensions'], done: ['Export PNGs at matched size', 'Ship build 1.0022'], skip: [] })
+  expect(marks).toEqual({ todo: ['Register GA dimensions'], done: ['Export PNGs at matched size', 'Ship build 1.0022'], skip: [], later: [] })
   const out = L.applyMarks([card(1, 'Export PNGs at matched size', 'doing')], marks, 9)
   expect(out.map(t => [t.title, t.status])).toEqual([
     ['Export PNGs at matched size', 'done'],
     ['Register GA dimensions', 'todo'],
     ['Ship build 1.0022', 'done'],
   ])
-  expect(L.boardMarks(undefined)).toEqual({ todo: [], done: [], skip: [] })
+  expect(L.boardMarks(undefined)).toEqual({ todo: [], done: [], skip: [], later: [] })
 })
 
 test('board: a Skip line closes a card as skipped, so dropped work leaves Todo without counting as done', () => {
@@ -584,7 +592,7 @@ test('token saved: CMD Deck sums the deck and every tool, shown last under a lin
   // every tool has a row whatever it saved, so a tool that is off never just vanishes; the total closes the section
   for (const name of ['Deck', 'Caveman', 'Graft', 'RTK', 'Optimizer', 'Ponytail', 'Graphify', 'TokenEcon.']) expect(section).toContain(name)
   expect(section.indexOf('Total')).toBeGreaterThan(section.indexOf('TokenEcon.'))
-  expect(section).toMatch(/○ \| Ponytail \| not installed/)
+  expect(section).toMatch(/○ \| Ponytail \| ○/)
 })
 
 test('board judge: an answer without Done/Skip lines still closes the cards it settles', async ($, on) => {
@@ -1528,14 +1536,16 @@ test('learn rules: a stated habit is offered like a correction', () => {
 })
 
 test('carry on: the gate stops at the cap, on a stall, in save mode, and a broken verdict never goes', () => {
-  const ok = { open: 2, sent: 1, max: 8, stalled: 0, isSaving: false, isBusy: false }
+  const ok = { open: 2, sent: 1, max: 8, isStalled: false, isSaving: false, isBusy: false }
   expect(L.continueBlock(ok)).toBe('')
-  expect(L.continueBlock({ ...ok, open: 0 })).toBe('board empty')
+  expect(L.continueBlock({ ...ok, open: 0 })).toContain('no card')
   expect(L.continueBlock({ ...ok, sent: 8 })).toContain('8 automatic steps')
-  expect(L.continueBlock({ ...ok, stalled: 2 })).toContain('closed no card')
+  expect(L.continueBlock({ ...ok, isStalled: true })).toContain('closed no card')
   expect(L.continueBlock({ ...ok, isSaving: true })).toContain('usage limit')
   expect(L.continueBlock({ ...ok, isBusy: true })).toContain('still running')
-  expect(L.parseContinue('{"go":true,"why":"next card is plain"}')).toEqual({ go: true, why: 'next card is plain' })
+  expect(L.parseContinue('{"go":true,"why":"next card is plain","now":[1,2,"x"],"later":[{"id":2,"until":"2027-01-08","why":"Meta fill"},{"id":3},7]}')).toEqual({ go: true, why: 'next card is plain', now: [1], later: [{ id: 2, until: '2027-01-08', later: 'Meta fill' }] })
+  // a yes that names no card to work on is a no
+  expect(L.parseContinue('{"go":true,"why":"x"}').go).toBe(false)
   expect(L.parseContinue('{"go":"yes"}').go).toBe(false)
   expect(L.parseContinue('go on').go).toBe(false)
   expect(L.parseContinue(undefined).go).toBe(false)
@@ -1547,7 +1557,7 @@ test('carry on: the gate stops at the cap, on a stall, in save mode, and a broke
 
 test('carry on: open cards and a go verdict send the next step; a stop after that asks for one final report', async ($, on) => {
   mock.clock(on, { now: 1_791_868_793_562 })
-  mock.store(on, { 'deck.tasks.s1': [card(1, 'Add pause button'), card(2, 'Wire pause to GameManager')] })
+  mock.store(on, { 'deck.tasks.s1': [card(1, 'Add pause button'), card(2, 'Wire pause to GameManager'), card(3, 'Add pause sound'), card(4, 'Test pause')] })
   on('session.start', () => ({ cwd: '/tmp/x' }) as any)
   on('session.id', () => ({ value: 's1' }) as any)
   on('command.register', () => ({ value: undefined }) as any)
@@ -1567,7 +1577,7 @@ test('carry on: open cards and a go verdict send the next step; a stop after tha
     sent.push(String(e.text))
     return { drop: 'held by the test' } as any
   })
-  let verdict = '{"go":true,"why":"next card plain"}'
+  let verdict = '{"go":true,"why":"next card plain","now":[2,3]}'
   on('model.complete', (_$: any, e: any) => ({ value: { isAnswered: true, text: String(e.system).startsWith('You decide') ? verdict : '{"done":[],"skip":[]}', usage: { input_tokens: 10, output_tokens: 5 } } }) as any)
   await $.session.start({ cwd: '/tmp/x', surface: null, isInteractive: false } as any)
   await $.turn.complete({ answer: 'Button added.\nDone: Add pause button', reason: 'answer' } as any)
@@ -1580,12 +1590,12 @@ test('carry on: open cards and a go verdict send the next step; a stop after tha
   expect(files[notes]).toContain('Closed: Add pause button')
   // the next answer asks the person something: no further step, one final report
   verdict = '{"go":false,"why":"asks which scene"}'
-  await $.turn.complete({ answer: 'Which scene holds the HUD?', reason: 'answer' } as any)
+  await $.turn.complete({ answer: 'Done: Wire pause to GameManager\nDone: Add pause sound\nWhich scene holds the HUD?', reason: 'answer' } as any)
   await new Promise(r => setTimeout(r, 30))
   expect(sent.length).toBe(2)
   expect(sent[1]).toContain('the run stopped (asks which scene)')
   // the report itself ends the run: nothing more is sent
-  verdict = '{"go":true,"why":"x"}'
+  verdict = '{"go":true,"why":"x","now":[4]}'
   await $.turn.complete({ answer: 'Final report. Needs you: which scene?', reason: 'answer' } as any)
   await new Promise(r => setTimeout(r, 30))
   expect(sent.length).toBe(2)
@@ -1619,6 +1629,90 @@ test('carry on: an answer that waits on the person sends nothing and leaves no n
   await new Promise(r => setTimeout(r, 30))
   expect(sent).toBe(0)
   expect(written.some(p => /\/run-\d+\.md$/.test(p))).toBe(false)
+})
+
+test('later: a waiting card keeps its day or reason, comes due on that day, and closing it clears the wait', () => {
+  expect(L.parseLater('after 2027-01-08')).toEqual({ until: '2027-01-08' })
+  expect(L.parseLater('2027-01-08, Meta fill')).toEqual({ until: '2027-01-08', later: 'Meta fill' })
+  expect(L.parseLater('after v79 is live')).toEqual({ later: 'after v79 is live' })
+  expect(L.parseLater('2027-13-45')).toEqual({ later: '2027-13-45' })
+  const marks = L.boardMarks('Later: Re-check Meta fill (2027-01-08)\n- Later: Clear the cache (after v79 is live)\nLater: No reason given')
+  const board = L.applyMarks([card(1, 'Re-check Meta fill')], marks, 5)
+  expect(board.map(t => [t.title, t.status, t.until, t.later])).toEqual([
+    ['Re-check Meta fill', 'todo', '2027-01-08', undefined],
+    ['Clear the cache', 'todo', undefined, 'after v79 is live'],
+    ['No reason given', 'todo', undefined, 'later'],
+  ])
+  expect(board.map(t => L.isWaiting(t, '2027-01-07'))).toEqual([true, true, true])
+  expect(L.isWaiting(board[0]!, '2027-01-08')).toBe(false)
+  expect(L.setCard(board[1]!, 'done', 9).later).toBeUndefined()
+  const md = L.progressMarkdown(board, '2027-01-08')
+  expect(md).toContain('## Next steps\n- Re-check Meta fill\n\n## Later\n- Clear the cache (after v79 is live)')
+})
+
+/** A chat with these cards; `verdict` answers the carry-on check. Gives what the deck sent and a turn end. */
+const carryChat = async ($: any, on: any, cards: Task[], verdict: () => string) => {
+  boot(on)
+  mock.store(on, { 'deck.tasks.s1': cards })
+  on('ui.toast', () => ({ value: undefined }) as any)
+  on('turn.complete', () => ({ text: '' }) as any)
+  on('classic.Stop', () => ({}) as any)
+  const sent: string[] = []
+  const asked: string[] = []
+  on('prompt.submit', (_: unknown, e: any) => {
+    sent.push(String(e.text))
+    return { drop: 'held by the test' } as any
+  })
+  on('model.complete', (_: unknown, e: any) => {
+    const isCarry = String(e.system).startsWith('You decide')
+    if (isCarry) asked.push(String(e.prompt))
+    return { value: { isAnswered: true, text: isCarry ? verdict() : '{"done":[],"skip":[]}', usage: { input_tokens: 10, output_tokens: 5 } } } as any
+  })
+  await $.session.start({ cwd: '/tmp/x', surface: null, isInteractive: false } as any)
+  const end = async (answer: string, jobs: unknown[] = []) => {
+    await $.classic.Stop({ hook_event_name: 'Stop', stop_hook_active: false, background_tasks: jobs } as any)
+    await $.turn.complete({ answer, reason: 'answer' } as any)
+    await new Promise(r => setTimeout(r, 30))
+  }
+  return { sent, asked, end }
+}
+
+test('carry on: nothing is sent while a background job runs, and the run goes on once it ended', async ($, on) => {
+  const { sent, asked, end } = await carryChat($, on, [card(1, 'Read phone results')], () => '{"go":true,"why":"results are in","now":[1]}')
+  await end('Three phones are running.', [{ id: 'b1', type: 'shell', status: 'running', description: 'phones' }])
+  expect(sent).toEqual([])
+  expect(asked).toEqual([])
+  await end('The phones finished.')
+  expect(sent.length).toBe(1)
+})
+
+test('carry on: only cards ready now are sent, the rest wait on the board, and a board of waiting cards asks nothing', async ($, on) => {
+  let verdict = '{"go":true,"why":"tests left","now":[1],"later":[{"id":2,"until":"2027-01-08","why":""},{"id":3,"why":"after v79 is live"}]}'
+  const { sent, asked, end } = await carryChat($, on, [card(1, 'Run the tests'), card(2, 'Re-check Meta fill'), card(3, 'Check start freezes')], () => verdict)
+  await end('Built it.')
+  expect(asked[0]).toContain('Today: 2026-10-13')
+  expect(sent.length).toBe(1)
+  expect(sent[0]).toContain('- Run the tests')
+  expect(sent[0]).not.toContain('Meta fill')
+  expect(sent[0]).not.toContain('start freezes')
+  const ui = await $.ui.mount({ plugin: 'command-deck', surface: 'terminal', component: 'Pane', props: {}, requestId: 'command-deck' } as any)
+  const all = (await ui.findAll({ type: 'Text' })).map((x: any) => x.text).join(' | ')
+  await ui.unmount()
+  expect(all).toMatch(/◷ \| Re-check Meta fill \| 2027-01-08 \| ◷ \| Check start freezes \| after v79 is live/)
+  // one card closed: too little for a report, and the waiting cards do not start another step
+  verdict = '{"go":true,"why":"x","now":[2,3]}'
+  await end('Tests pass.\nDone: Run the tests')
+  expect(sent.length).toBe(1)
+  expect(asked.length).toBe(1)
+})
+
+test('carry on: one step that closes no card ends the run', async ($, on) => {
+  const { sent, end } = await carryChat($, on, [card(1, 'Fix the crash')], () => '{"go":true,"why":"x","now":[1]}')
+  await end('Started.')
+  expect(sent.length).toBe(1)
+  await end('Still looking.')
+  await end('Still looking.')
+  expect(sent.length).toBe(1)
 })
 
 test('board judge: a plan the answer did not follow is dropped, and the work the answer says is left becomes cards', async ($, on) => {

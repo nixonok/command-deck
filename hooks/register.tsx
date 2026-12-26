@@ -62,8 +62,9 @@ const recentAsks: string[] = []
 // `held` is the notes not yet on disk: a file is written only for a run the deck itself carried on
 // the to-do list on its way into the fresh chat the deck is opening (a new chat has a new id, so nothing is stored for it yet)
 let boardCarry: Task[] | null = null
-type Run = { sent: number; stalled: number; open: number; steps: number; notes: string; held: string; isWrapUp: boolean; isOver: boolean }
-const newRun = (): Run => ({ sent: 0, stalled: 0, open: 0, steps: 0, notes: '', held: '', isWrapUp: false, isOver: false })
+// `closed` is the closed cards at the last answer, `closedBefore` those at the deck's first own send
+type Run = { sent: number; closed: number; closedBefore: number; steps: number; notes: string; held: string; isWrapUp: boolean; isOver: boolean }
+const newRun = (): Run => ({ sent: 0, closed: 0, closedBefore: 0, steps: 0, notes: '', held: '', isWrapUp: false, isOver: false })
 let run = newRun()
 // prompt cache: estimated from the clock (the server is never asked), see lib.ts coldCheck
 let lastTouch = 0
@@ -75,6 +76,8 @@ let toolsOn = true
 let warmUntil = 0
 let isPinging = false
 let isTurnLive = false
+// shells, monitors and other work the engine says still runs behind the chat, as of the last answer
+let backgroundJobs = 0
 let coldWarned = false
 // graft: the repo has an index (fixed at session start, so the system prompt line never changes mid-chat)
 let hasGraft = false
@@ -743,10 +746,10 @@ async function judgeBoard($: any, answer: string, open: Task[]): Promise<void> {
 }
 
 /**
- * After a main turn's answer: keeps the answer in the run's notes, then sends the next message itself when cards are
- * open and nothing waits on the person, or asks for one final report when a run of its own sends ends.
+ * After a main turn's answer: keeps the answer in the run's notes, then sends the next message itself when cards can be
+ * worked on now and nothing waits on the person, or asks for one final report when a run that closed enough cards ends.
  */
-async function carryOn($: any, answer: string, closed: string[]) {
+async function carryOn($: any, answer: string, doneTitles: string[]) {
   const mine = run
   if (mine.isOver) return
   const wasWrapUp = mine.isWrapUp
@@ -757,7 +760,7 @@ async function carryOn($: any, answer: string, closed: string[]) {
   const now = await $.clock.now()
   mine.steps += 1
   if (!mine.notes) mine.notes = `${DIR}/run-${L.stamp(now)}.md`
-  mine.held += L.runNote(mine.steps, new Date(now).toISOString().slice(11, 16), closed, answer)
+  mine.held += L.runNote(mine.steps, new Date(now).toISOString().slice(11, 16), doneTitles, answer)
   // one answer needs no file: the notes reach disk from the deck's first own send on
   const flush = async () => {
     const prev = (await readFile($, mine.notes)) || `# Command Deck run ${new Date(now).toISOString().slice(0, 10)}\n\n`
@@ -769,32 +772,42 @@ async function carryOn($: any, answer: string, closed: string[]) {
     mine.isOver = true
     return
   }
-  const open = all.filter(t => t.status === 'todo')
-  if (mine.sent) mine.stalled = open.length >= mine.open ? mine.stalled + 1 : 0
-  mine.open = open.length
+  const open = all.filter(t => t.status === 'todo' && !L.isWaiting(t, L.dayKey(now)))
+  const closed = all.filter(t => t.status !== 'todo' && t.status !== 'doing').length
+  const isStalled = mine.sent > 0 && closed <= mine.closed
+  mine.closed = closed
+  if (!mine.sent) mine.closedBefore = closed
   const limits = await read($, limitsA)
   const savePct = opt('saveModePct', 80)
   const max = opt('autoContinueMax', 8)
-  const isBusy = () => run !== mine || isTurnLive || isCompacting || liveAgents.size > 0
+  const isBusy = () => run !== mine || isTurnLive || isCompacting || liveAgents.size > 0 || backgroundJobs > 0
   let why = L.continueBlock({
     open: open.length,
     sent: mine.sent,
     max,
-    stalled: mine.stalled,
+    isStalled,
     isSaving: savePct > 0 && Math.max(limits.fiveHour?.pct ?? 0, limits.sevenDay?.pct ?? 0) >= savePct,
     isBusy: isBusy(),
   })
   if (!why) {
-    const r = await $.model.complete({ model: 'haiku', system: L.CONTINUE_SYSTEM, prompt: L.judgePrompt(answer, open), maxTokens: 120, effort: 'low', timeoutMs: 30000 })
+    const r = await $.model.complete({ model: 'haiku', system: L.CONTINUE_SYSTEM, prompt: `Today: ${L.dayKey(now)}\n${L.judgePrompt(answer, open)}`, maxTokens: 600, effort: 'low', timeoutMs: 30000 })
     if (r.isAnswered) await addUsage($, 'haiku', { ...r.usage, model: 'haiku' })
-    const verdict = r.isAnswered ? L.parseContinue(r.text) : { go: false, why: 'no verdict' }
+    const verdict = r.isAnswered ? L.parseContinue(r.text) : L.parseContinue('')
     // the person typed, or other work began, while the judge read: this turn's verdict is stale
     if (isBusy()) return
-    if (verdict.go) {
+    if (verdict.later.length) {
+      const waits = new Map(verdict.later.map(({ id, ...wait }) => [id, wait]))
+      const asked = (t: Task) => t.status === 'todo' && open.some(o => o.id === t.id && o.title === t.title)
+      await update($, tasksA, (l: Task[]) => l.map(t => (asked(t) && waits.has(t.id) ? { ...t, later: undefined, until: undefined, ...waits.get(t.id) } : t)))
+      await save($)
+      await writeProgress($)
+    }
+    const ready = open.filter(t => verdict.now.includes(t.id))
+    if (verdict.go && ready.length) {
       mine.sent += 1
       await flush()
-      $.ui.toast(`Carrying on by itself (${mine.sent}/${max}): ${open.length} card${open.length === 1 ? '' : 's'} left.`)
-      await $.prompt.submit({ text: L.continuePrompt(open.map(t => t.title), mine.notes, mine.sent, max) }).catch(() => undefined)
+      $.ui.toast(`Carrying on by itself (${mine.sent}/${max}): ${ready.length} card${ready.length === 1 ? '' : 's'} to do now.`)
+      await $.prompt.submit({ text: L.continuePrompt(ready.map(t => t.title), mine.notes, mine.sent, max) }).catch(() => undefined)
       return
     }
     why = verdict.why || 'waits on you'
@@ -803,6 +816,10 @@ async function carryOn($: any, answer: string, closed: string[]) {
   if (isBusy()) return
   // one answer is its own report; only a run of the deck's own sends gets one written from the notes
   if (!mine.sent) return
+  if (closed - mine.closedBefore < L.REPORT_AFTER) {
+    mine.isOver = true
+    return
+  }
   mine.isWrapUp = true
   $.ui.toast(`Run stopped: ${why}. Writing the final report.`)
   await $.prompt.submit({ text: L.wrapUpPrompt(mine.notes, why) }).catch(() => undefined)
@@ -1492,7 +1509,7 @@ export const register: Register = (on, options) => {
         graftNudgedTurn = true
         graftNudges += 1
         notes.push(L.GRAFT_NUDGE)
-      } else if (tool.startsWith('mcp__token-optimizer__smart_')) {
+      } else if (L.isOptimizerName(tool)) {
         await addSaving('optimizer', opt('optimizerTokensPerCall', 1200), $)
       }
       if (ext && !got.deny && !got.isError) {
@@ -1551,7 +1568,7 @@ export const register: Register = (on, options) => {
       turnSent = undefined
       lastAnswer = String((e as { answer?: string }).answer ?? '')
       // board lines (Done:/Skip:) would fill the kept tail, where an answer's offer or fix list sits
-      remember('Assistant', lastAnswer.replace(/^(Todo|Done|Skip): .*$/gm, ''), 1200)
+      remember('Assistant', lastAnswer.replace(/^(Todo|Done|Skip|Later): .*$/gm, ''), 1200)
       lastTouch = await $.clock.now()
       lastReal = lastTouch
       coldWarned = false
@@ -1653,6 +1670,12 @@ export const register: Register = (on, options) => {
 
   on('classic.UserPromptSubmit', async ($, e, next) => {
     await safe($, noteMode($, e.permission_mode))
+    return next(e)
+  })
+
+  // the engine's own list of work still running behind the chat, read each time the main loop stops
+  on('classic.Stop', ($, e, next) => {
+    backgroundJobs = e.background_tasks?.length ?? 0
     return next(e)
   })
 
@@ -2005,9 +2028,10 @@ export const register: Register = (on, options) => {
 
     // ---------------- board: the live agents, then the to-do list as one slim row a card, each in its own colour
     const mins2 = (t: Task) => (t.startedAt ? Math.max(0, Math.round(((t.endedAt ?? now) - t.startedAt) / 60_000)) : 0)
+    const isLater = (t: Task) => L.isWaiting(t, L.dayKey(now))
     const todoRow = (t: Task) => {
-      const mark = t.status === 'done' ? '✓' : t.status === 'failed' ? '✗' : t.status === 'skipped' ? '–' : t.status === 'doing' ? '◐' : '□'
-      const took = t.status === 'doing' && mins2(t) > 0 ? `${mins2(t)}m` : t.status === 'done' && t.tokens > 0 ? L.compact(t.tokens) : ''
+      const mark = t.status === 'done' ? '✓' : t.status === 'failed' ? '✗' : t.status === 'skipped' ? '–' : t.status === 'doing' ? '◐' : isLater(t) ? '◷' : '□'
+      const took = isLater(t) ? L.laterText(t) : t.status === 'todo' && t.until ? 'due' : t.status === 'doing' && mins2(t) > 0 ? `${mins2(t)}m` : t.status === 'done' && t.tokens > 0 ? L.compact(t.tokens) : ''
       return (
         <Box key={`todo-${t.id}`} columnGap={1}>
           <Box flexShrink={0}>
@@ -2016,7 +2040,7 @@ export const register: Register = (on, options) => {
             </Text>
           </Box>
           <Box width={0} flexGrow={1} overflow="hidden">
-            <Text dimColor={t.status === 'done' || t.status === 'skipped'} bold={t.status === 'doing'} wrap="truncate-end">
+            <Text dimColor={t.status === 'done' || t.status === 'skipped' || isLater(t)} bold={t.status === 'doing'} wrap="truncate-end">
               {t.title}
             </Text>
           </Box>
@@ -2030,7 +2054,7 @@ export const register: Register = (on, options) => {
     }
     // open work first, then what closed last; older closed rows are counted, not listed
     const DONE_SHOWN = 4
-    const open = tasks.filter(t => t.status === 'doing' || t.status === 'todo').sort((x, y) => Number(y.status === 'doing') - Number(x.status === 'doing'))
+    const open = tasks.filter(t => t.status === 'doing' || t.status === 'todo').sort((x, y) => Number(y.status === 'doing') - Number(x.status === 'doing') || Number(isLater(x)) - Number(isLater(y)))
     const closed = tasks.filter(t => t.status === 'done' || t.status === 'failed' || t.status === 'skipped')
     const todoList = tasks.length ? (
       <Box key="todos" flexDirection="column">
@@ -2129,8 +2153,10 @@ export const register: Register = (on, options) => {
     const graftState = L.toolState('graft', limits.servers, limits.skillTokens, savings.graft, limits.skills)
     const graphifyState = L.toolState('graphify', limits.servers, undefined, savings.graphify, limits.skills)
     const tokenEconState = L.toolState('tokeneconomizer', limits.servers, undefined, 0, limits.skills)
+    const optimizerState = L.toolState('optimizer', limits.servers, limits.skillTokens, savings.optimizer, limits.skills)
+    const ponytailState = L.toolState('ponytail', undefined, undefined, savings.ponytail, limits.skills)
     const missing = (
-      [['graft', graftState], ['graphify', graphifyState], ['tokeneconomizer', tokenEconState]] as [L.ToolName, L.ToolState][]
+      [['graft', hasGraft ? 'active' : graftState], ['rtk', rtk?.state ?? 'active'], ['optimizer', optimizerState], ['ponytail', ponytailState], ['graphify', graphifyState], ['tokeneconomizer', tokenEconState]] as [L.ToolName, L.ToolState][]
     )
       .filter(([, st]) => st === 'missing')
       .map(([t]) => t)
@@ -2151,9 +2177,9 @@ export const register: Register = (on, options) => {
         // caveman is the deck's own text now: on whenever its option is on, with no skill to install or load
         saveRow('Caveman', savings.caveman, outPrice, opt('caveman', 1) > 0 ? 'active' : 'inactive'),
         saveRow('Graft', savings.graft, inPrice, hasGraft ? 'active' : graftState, 'graft'),
-        saveRow('RTK', rtkSaved, inPrice, rtk?.state ?? 'missing'),
-        saveRow('Optimizer', savings.optimizer, inPrice, L.toolState('optimizer', limits.servers, limits.skillTokens, savings.optimizer, limits.skills)),
-        saveRow('Ponytail', savings.ponytail, outPrice, L.toolState('ponytail', undefined, undefined, savings.ponytail, limits.skills)),
+        saveRow('RTK', rtkSaved, inPrice, rtk?.state ?? 'missing', 'rtk'),
+        saveRow('Optimizer', savings.optimizer, inPrice, optimizerState, 'optimizer'),
+        saveRow('Ponytail', savings.ponytail, outPrice, ponytailState, 'ponytail'),
         saveRow('Graphify', savings.graphify, inPrice, graphifyState, 'graphify'),
         saveRow('TokenEcon.', 0, inPrice, tokenEconState, 'tokeneconomizer'),
         missing.length > 1 ? <Button key="install-all" label={`Install all (${missing.length})`} onPress={() => askInstall(missing)} /> : null,

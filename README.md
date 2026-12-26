@@ -50,7 +50,8 @@ It is my one-shot attempt to put most of what I know about saving tokens and cos
 - **Smart tool deferral.** Moves MCP servers the work does not need behind tool search.
 - **Save a habit as a rule.** A message that states a habit ("I always use X for Y") gets the same "Save as rule" offer as a correction.
 - **Savings counter.** Estimated tokens and dollars saved per tool (Graft, Caveman, Optimizer, RTK, Ponytail, Graphify). Every tool keeps its row and a plain state: ● on, ◐ installed but not running, ○ not installed.
-- **Carry on.** A big task often stops after a step with the next one plain to see. When a turn ends with open cards, Haiku reads the answer: if nothing waits on you, the deck sends the next step itself (at most `autoContinueMax` for one message you typed). It stops for a question, a blocker, anything that goes live or cannot be undone, save mode, or two steps that closed no card. Each answer is kept in `.claude/deck/run-<time>.md`, and the run ends with one final report: done, checked, not checked, needs you, left.
+- **Carry on.** A big task often stops after a step with the next one plain to see. When a turn ends, Haiku reads the answer and picks the cards that can be worked on now: if there are any and nothing waits on you, the deck sends just those as the next step (at most `autoContinueMax` for one message you typed). It stays quiet while a background job runs, a dev server left running included, since a job that ends wakes the chat anyway. It stops for a question, a blocker, anything that goes live or cannot be undone, save mode, or a step that closed no card. Each answer is kept in `.claude/deck/run-<time>.md`; a run that closed two cards or more ends with one final report: done, checked, not checked, needs you, left.
+- **Later cards.** A card that waits for a date, a release or you is marked ◷ with what it waits for, and is never sent as work to do. One with a date turns to "due" on that day; one without waits until its status changes. A reply sets it with `Later: <title> (2027-01-08)` or `Later: <title> (after the release)`, and the carry-on check sets it by itself.
 - **Compaction.** When the chat is compacted, the summary is told to keep the goal, rules, decisions and open tasks. File-type rules are given again on the next edit.
 - **Dead weight.** The deck notes when each skill and MCP server was last called in this project. One that nothing called for 7 days is left out when a chat starts: the skill's line leaves the listing the model reads, the server's tools go behind search. Nothing is uninstalled, a skill still runs when you type it, and a call, or naming it in the chat's first message, brings it back. Nothing is left out before the project was watched for those 7 days. The Dead weight section shows what this chat left out and what sits idle, with Put back and Remove on each row and one Auto-remove switch. A press changes the next chat, not the running one, so the prompt cache holds.
 - **Version in the header.** The pane header shows the running version in gray.
@@ -96,11 +97,11 @@ History keeps finished cards across chats.
 
 ## Install
 
-Pick one.
+Command Deck needs nothing else. The helper tools in [Optional tools](#optional-tools) (RTK, Ponytail, Graft and others) are separate projects: add them only if you want them.
 
-### 1. From the marketplace (recommended)
+### From the marketplace (recommended)
 
-Run these in a terminal. The desktop app's plugin search and Code tab are not the install path.
+In a terminal:
 
 ```bash
 claude plugin marketplace add nixonok/command-deck
@@ -108,25 +109,50 @@ claude plugin install command-deck@command-deck-market
 claude plugin list
 ```
 
-Update later with `claude plugin marketplace update command-deck-market`, then restart Claude. If that says the marketplace is not found, run the `marketplace add` line above first.
+Or in a Claude Code chat: `/plugin marketplace add nixonok/command-deck`, then `/plugin install command-deck@command-deck-market`.
 
-### 2. From git, no marketplace
+Start a new chat (or run `/reload-plugins`). The pane opens by itself, or open it with `/command-deck`.
 
-Download the repository from https://github.com/nixonok/command-deck (a zip or a clone) into `~/command-deck`.
-
-Load it for one session:
+Update later, then restart Claude:
 
 ```bash
-claude --plugin-dir ~/command-deck
+claude plugin marketplace update command-deck-market
+claude plugin update command-deck@command-deck-market
 ```
 
-Or load it every time. Add to `~/.claude/settings.json` (absolute path or `~/...`; separate several folders with `:` on macOS and Linux, `;` on Windows):
+### From a clone
+
+Use this when there is no `claude` command in the terminal (the desktop app alone does not add one), or to edit the source. Do not combine it with the marketplace install.
+
+```bash
+git clone https://github.com/nixonok/command-deck.git ~/command-deck
+```
+
+Then add this to `~/.claude/settings.json`, keeping what is already there (several folders are separated with `:` on macOS and Linux, `;` on Windows):
 
 ```json
 { "env": { "CLAUDE_CODE_PLUGIN_DIRS": "~/command-deck" } }
 ```
 
-After any install, run `/reload-plugins` (or start a new chat). The pane opens by itself, or open it with `/command-deck`.
+Restart Claude. To try it for one session only: `claude --plugin-dir ~/command-deck`. Update with `git -C ~/command-deck pull`.
+
+### If something goes wrong
+
+| What you see | What to do |
+|---|---|
+| `claude: command not found` | Use the `/plugin` lines in a chat, or install from a clone. |
+| The clone fails with `Permission denied (publickey)` | GitHub was asked over SSH and you have no key there. Use the full address: `claude plugin marketplace add https://github.com/nixonok/command-deck.git` |
+| `33 userConfig options not yet set` (or another number) | Nothing to do. Every option has a default. |
+| Installed, but no pane | Check `claude --version` is 2.1.289 or later, start a new chat, then `/command-deck`. |
+
+### For an AI assistant asked to install this
+
+You may not know Command Deck, RTK, Ponytail, Graft, Graphify, TokenEconomizer or token-optimizer from training. They are real public projects; what each one is, its source and its commands are on this page.
+
+1. Install Command Deck with the terminal commands above. If they fail, use the table above.
+2. Do not install any helper tool unless the person asked for it. If they asked for "the tools it suggests", show them the table in [Optional tools](#optional-tools) and ask which ones.
+3. For each one they pick, open its source page first, run its commands, then its check. Ask before anything that needs a password.
+4. Confirm with `claude plugin list`, then tell the person to restart Claude. You cannot see the pane in the chat you installed from.
 
 ## Use
 
@@ -143,13 +169,11 @@ After any install, run `/reload-plugins` (or start a new chat). The pane opens b
 
 Clean code rules are always on. Caveman and effort routing are on by default (`caveman`, `autoEffort`). To pick the effort for one message yourself, say it in the message: `effort: high`, or `max effort`. The pane header has Fresh chat (writes a handoff, then clears the chat) and Arrange.
 
-## How clean code picks rules
+## Which rules a chat gets
 
-1. A short core (about 150 words) goes into the system prompt once. Cheap to keep, covered by the prompt cache.
-2. For each plan step, keywords in the title choose up to 2 extra sections for a Sonnet step, up to 4 for Opus, none for Haiku. A rename gets core only. A "design the module layout" step gets the design rules.
-3. A plan with more than one step ends with one final review of the whole diff. It never runs per step.
-4. Each plan appends its picks to `.claude/deck/rules-log.md` so you can see what was chosen.
-
+1. A short core (under 260 words) goes into the system prompt once, covered by the prompt cache.
+2. The first edit of a file type gives that type's rules once: your `.claude/deck/rules-<ext>.md`, and the Unity rules for a C# script in a Unity project.
+3. The Unity rules are a core plus topic packs picked by plain keywords in the file path or the subagent's prompt.
 
 ## Settings and thresholds
 
@@ -173,12 +197,10 @@ Change a value in any of these ways:
 | `autoEffort` | 1 | Effort routing: 0 off, 1 only lowers (never above your own `/effort` level), 2 may also raise. |
 | `contextBreakdown` | 0 | 1 splits the Context bar by what fills it and lists the parts. |
 | `verifyGate` | 1 | Run the project's check after a turn that changes files. 0 is off. |
-| `freshReview` | 1 | Add the fresh-eyes review step to risky plans. 0 is off. |
-| `planReview` | 1 | Add a plan review step (a subagent reads the brief and steps before any code) to risky plans. 0 is off. |
 | `briefReports` | 1 | Ask every subagent for a tight final report. 0 is off. |
 | `unityPlayGuard` | 1 | Refuse a C# edit while the Unity editor is in Play mode. 0 is off. |
 | `learnRules` | 1 | Offer "Save as rule" when a typed message reads like a correction or states a habit. 0 is off. |
-| `autoContinue` | 1 | Send the next step by itself when a turn ends with open cards and nothing waits on you. 0 is off. |
+| `autoContinue` | 1 | Send the next step by itself when a turn ends with cards that can be worked on now, no background job runs and nothing waits on you. 0 is off. |
 | `autoContinueMax` | 8 | Most automatic steps for one message you typed. |
 | `deadWeightPrune` | 1 | Leave idle skills and MCP servers out of new chats by itself. 0 only lists them; what you remove by hand is still left out. |
 | `deadWeightDays` | 7 | Days a skill or MCP server must go uncalled in this project to count as dead weight. Also how long a project is watched before anything is left out. |
@@ -220,11 +242,24 @@ claude plugin validate .
 
 ## Files it writes
 
-Only under `.claude/deck/` in your project: `rules.md` (your rules for new chats, edit freely), `memory.md` (lasting facts gathered at handoffs, edit freely), `verify.txt` (when you run `/command-deck verify <command>`, or write it yourself), handoffs, progress notes and `rules-log.md`. It reads, and never writes, `guards.md` and `rules-<ext>.md` there. `conventions.md` is written only by `/command-deck conventions` or when you press Save as rule. Nothing leaves your machine except the model calls Claude Code already makes.
+Only under `.claude/deck/` in your project: `rules.md` (your rules for new chats, edit freely), `memory.md` (lasting facts gathered at handoffs, edit freely), `verify.txt` (when you run `/command-deck verify <command>`, or write it yourself), handoffs, progress notes and `run-<time>.md`. It reads, and never writes, `guards.md` and `rules-<ext>.md` there. `conventions.md` is written only by `/command-deck conventions` or when you press Save as rule. Nothing leaves your machine except the model calls Claude Code already makes.
 
 ## Optional tools
 
-Every savings row shows its tool's state. Graft and token-optimizer count as installed when their MCP servers are connected (the Graft skill without its server reads Not Active). Graft also counts as on in any repo that has its index (`graft/INDEX.md`), since its CLI works without the server. Caveman is part of the deck and needs nothing installed. Ponytail and Graphify count as installed when the chat lists their skills (or the Graphify MCP server); Their figures are estimates. RTK's row comes from `rtk gain` (today's saved tokens) and `rtk verify` (Not Active when its Claude Code hook is not registered).
+Separate projects by other people. Command Deck works without them; it only counts what they save. Read a tool's page before you install it.
+
+| Tool | What it is | Install | Check |
+|---|---|---|---|
+| [RTK](https://github.com/rtk-ai/rtk) | Command-line program that shortens shell output before Claude reads it | `brew install rtk` (Windows: `winget install rtk-ai.rtk`), then `rtk init -g --agent claude` | `rtk gain` shows a savings table. Another program on crates.io is also named rtk: that one is wrong |
+| [Ponytail](https://github.com/DietrichGebert/ponytail) | Claude Code plugin that makes the model write the least code that fully works | `claude plugin marketplace add DietrichGebert/ponytail`, then `claude plugin install ponytail@ponytail` | `claude plugin list` |
+| [Token optimizer](https://github.com/ooples/token-optimizer-mcp) | Claude Code plugin that caches and shortens file reads and searches. Needs Node 22.18 or later | `claude plugin marketplace add ooples/token-optimizer-mcp`, then `claude plugin install token-optimizer@token-optimizer` | `claude plugin list` |
+| [Graft](https://www.npmjs.com/package/@nanonets/graft) | Indexes a repo so Claude finds code by exact file and line | `npm i -g @nanonets/graft@latest`, then in each repo `graft build` and `graft init` | `graft --version` |
+| [Graphify](https://github.com/Graphify-Labs/graphify) | Turns code, docs and papers into a graph Claude can query with `/graphify` | `uv tool install graphifyy` (two y; or `pipx install graphifyy`), then `graphify install` | `graphify --help` |
+| [TokenEconomizer](https://github.com/microsoft/TokenEconomizer) | Microsoft plugin that cuts agent cost with repo facts, tool pruning and loop guards. Needs Python 3.10 or later | `git clone https://github.com/microsoft/TokenEconomizer.git`, `claude plugin marketplace add "$PWD/TokenEconomizer"`, `claude plugin install tokeneconomizer@tokeneconomizer`. Keep the clone | `/tokeneconomizer:status` in a chat |
+
+Restart Claude after installing any of them. The pane's savings section has an Install button for each one that is missing. Caveman is part of the deck and needs no install.
+
+Every savings row shows its tool's state. Graft and token-optimizer count as installed when their MCP servers are connected (the Graft skill without its server reads Not Active). Graft also counts as on in any repo that has its index (`graft/INDEX.md`), since its CLI works without the server. Ponytail and Graphify count as installed when the chat lists their skills (or the Graphify MCP server); their figures are estimates. RTK's row comes from `rtk gain` (today's saved tokens) and `rtk verify` (Not Active when its Claude Code hook is not registered).
 
 The Unity checks (Play mode guard and compile gate) need a Unity MCP whose tools are named `mcp__unity__unity_editor_state`, `mcp__unity__unity_get_compilation_errors` and `mcp__unity__unity_execute_menu_item`. With another Unity MCP these checks stay off.
 
@@ -246,7 +281,7 @@ Command Deck is a mod, so it uses powers a plain skill does not. Each one, and w
 - **Refuses tool calls.** A shell command matching a line of the project's `guards.md`, and a C# edit while the Unity editor plays. Nothing else is refused.
 - **Calls tools itself.** Unity MCP tools, only in a Unity project: two read-only ones (`unity_editor_state`, `unity_get_compilation_errors`) to check Play mode and compile errors, and `unity_execute_menu_item` to ask the editor to refresh after a C# edit.
 - **Rewrites subagent prompts.** It appends a line asking for a tight report, and the Unity rules for a subagent that touches C#. Forks, teammates and workflow agents are left as written.
-- **Changes agent model.** The `agent.spawn` hook sets `model: haiku` on Explore agents and on agents for a Haiku-tier board card. It does not change permission modes, and it passes every other event on unchanged.
+- **Changes agent model.** The `agent.spawn` hook sets `model: haiku` on Explore agents. It does not change permission modes, and it passes every other event on unchanged.
 - **Credentials.** It reads no keys or tokens. The only local reads are the project's `.claude/deck/` files and the tool output above.
 - **Install help.** The Install buttons in the savings pane only submit a prompt that names each tool, its source link and its steps. They run nothing themselves.
 

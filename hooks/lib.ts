@@ -176,7 +176,10 @@ export function skillNames(list: { name?: unknown; pluginName?: unknown }[] | un
   return [...out]
 }
 
-export type ToolName = 'graft' | 'optimizer' | 'caveman' | 'ponytail' | 'graphify' | 'tokeneconomizer'
+/** True for the token-optimizer server or one of its tools, added by hand or by its plugin (which prefixes the name). */
+export const isOptimizerName = (name: string): boolean => /^(mcp_)?(plugin_token_optimizer_)?token_optimizer(_smart_|$)/.test(norm(name))
+
+export type ToolName = 'graft' | 'optimizer' | 'caveman' | 'ponytail' | 'graphify' | 'tokeneconomizer' | 'rtk'
 
 // A tool counts as available when its MCP server is connected or it already saved something. With no server data yet
 // we assume available, so a missing breakdown never shows a false "not available". Caveman is a skill with no install
@@ -193,17 +196,37 @@ export const toolAvailable = (
   if (tool === 'ponytail' || tool === 'graphify' || tool === 'tokeneconomizer') return Boolean(skills?.includes(tool) || servers?.some(sv => norm(sv.server) === tool))
   if (tool === 'caveman') return skillTokens === undefined || skillTokens > 0
   if (!servers) return true
-  const want = tool === 'graft' ? 'graft' : 'token_optimizer'
-  return servers.some(sv => norm(sv.server) === want)
+  if (tool === 'graft') return servers.some(sv => norm(sv.server) === 'graft')
+  return servers.some(sv => isOptimizerName(sv.server))
 }
 
-/** What each installable tool is, where it lives, and the steps any Claude can follow to install it. */
+/** What each installable tool is, where it lives, and the steps any Claude can follow to install it. The README's
+ * Optional tools table says the same: change both together. */
 export const TOOL_INFO: Partial<Record<ToolName, { label: string; what: string; link: string; steps: string }>> = {
+  rtk: {
+    label: 'RTK',
+    what: 'command-line program (Rust Token Killer) that shortens shell output before Claude reads it',
+    link: 'https://github.com/rtk-ai/rtk',
+    steps:
+      'macOS or Linux with Homebrew: `brew install rtk`. Windows: `winget install rtk-ai.rtk`. Then `rtk init -g --agent claude` to register its hook. Check: `rtk gain` prints a savings table (another program on crates.io is also named rtk; that one is wrong). Restart Claude Code.',
+  },
+  ponytail: {
+    label: 'Ponytail',
+    what: 'Claude Code plugin that makes the model write the least code that fully works',
+    link: 'https://github.com/DietrichGebert/ponytail',
+    steps: '`claude plugin marketplace add DietrichGebert/ponytail`, then `claude plugin install ponytail@ponytail`. Restart Claude Code.',
+  },
+  optimizer: {
+    label: 'Token optimizer',
+    what: 'Claude Code plugin with an MCP server that caches and shortens file reads and searches',
+    link: 'https://github.com/ooples/token-optimizer-mcp',
+    steps: 'Node 22.18 or later is needed. `claude plugin marketplace add ooples/token-optimizer-mcp`, then `claude plugin install token-optimizer@token-optimizer`. Restart Claude Code.',
+  },
   graft: {
     label: 'Graft',
     what: 'indexes the repo into a graph so Claude finds code with exact file:line instead of grepping',
     link: 'https://www.npmjs.com/package/@nanonets/graft',
-    steps: 'Run `npm i -g @nanonets/graft@latest`, then read the package README for how to register its MCP server and skill. Restart Claude Code.',
+    steps: 'Run `npm i -g @nanonets/graft@latest`. Then, in each repo to index: `graft build`, and `graft init` to register its MCP server and hooks. Restart Claude Code.',
   },
   graphify: {
     label: 'Graphify',
@@ -226,7 +249,7 @@ export function installPrompt(tools: ToolName[]): string {
     const i = TOOL_INFO[t]
     return i ? [`- ${i.label}: ${i.what}.\n  Source: ${i.link}\n  Install: ${i.steps}`] : []
   })
-  return `Install these tools for me. Read each source page first and use its own install steps; ask before anything that needs a password.\n${rows.join('\n')}\nWhen done, tell me to restart Claude Code.`
+  return `Install these optional helper tools for Command Deck. You may not know their names: each line says what it is and links its source. Read the source page first; if its install steps differ from these, use the page's. Ask before anything that needs a password.\n${rows.join('\n')}\nWhen done, tell me to restart Claude Code.`
 }
 
 export type ToolState = 'active' | 'inactive' | 'missing'
@@ -296,7 +319,7 @@ export function parseGit(branchLine: string, porcelain: string, refs: string): G
 
 // ---------------------------------------------------------------- auto-plan
 
-export const HOUSE_SECTION = `Command Deck is active. Work in this chat: a subagent starts cold and returns only a summary. Use one only for independent jobs run together (Haiku for mechanical edits to different files), reading that would flood this chat (Explore) or a fresh-eyes review. Run long builds, tests and checks in the background; keep replies short. Wait for every subagent before the final answer; never redo its work. Every subagent becomes a board card named by its description, so give each a clear one. New work you plan and work you finish yourself goes on the board through TodoWrite or TaskCreate/TaskUpdate; without those tools, end a reply that changed files with a line "Todo: <title>" for each new task, "Done: <title>" for each task verified done and "Skip: <title>" for each task dropped on purpose, so no card stays in Todo once nothing will work on it.`
+export const HOUSE_SECTION = `Command Deck is active. Work in this chat: a subagent starts cold and returns only a summary. Use one only for independent jobs run together (Haiku for mechanical edits to different files), reading that would flood this chat (Explore) or a fresh-eyes review. Run long builds, tests and checks in the background; keep replies short. Wait for every subagent before the final answer; never redo its work. Every subagent becomes a board card named by its description, so give each a clear one. New work you plan and work you finish yourself goes on the board through TodoWrite or TaskCreate/TaskUpdate; without those tools, end a reply that changed files with a line "Todo: <title>" for each new task, "Done: <title>" for each task verified done "Skip: <title>" for each task dropped on purpose and "Later: <title> (YYYY-MM-DD, or what it waits for)" for each task that cannot be worked on yet, so no card stays in Todo once nothing will work on it.`
 
 // rides only in a repo graft has indexed; fixed for the whole chat, so the cached system prompt never changes
 export const GRAFT_LINE = 'Code search in this repo: graft first (`graft ask "<task>" --source` for how or where, `graft grep "<literal>"` for every hit, `graft callers <symbol>` before changing a symbol). Plain grep only for text graft does not index.'
@@ -456,7 +479,8 @@ export const stamp = (ms: number): string => new Date(ms).toISOString().slice(0,
 const box = (s: Status): string => (s === 'done' ? '[x]' : s === 'failed' ? '[!]' : s === 'skipped' ? '[-]' : s === 'doing' ? '[~]' : '[ ]')
 
 export function progressMarkdown(tasks: Task[], date: string): string {
-  const next = tasks.filter(t => t.status === 'todo' || t.status === 'doing')
+  const next = tasks.filter(t => (t.status === 'todo' || t.status === 'doing') && !isWaiting(t, date))
+  const later = tasks.filter(t => isWaiting(t, date))
   return [
     `# Progress ${date}`,
     '',
@@ -465,6 +489,7 @@ export function progressMarkdown(tasks: Task[], date: string): string {
     '',
     '## Next steps',
     ...(next.length ? next.map(t => `- ${t.title}`) : ['- nothing open']),
+    ...(later.length ? ['', '## Later', ...later.map(t => `- ${t.title} (${laterText(t)})`)] : []),
     '',
   ].join('\n')
 }
@@ -534,7 +559,7 @@ export function handoffMarkdown(args: {
     ...args.tasks.map(t => `- ${box(t.status)} ${t.title} (${TIER_LABEL[t.tier]})${t.note ? ` — ${t.note}` : ''}`),
     '',
     '## Next steps',
-    ...(args.tasks.filter(t => t.status !== 'done' && t.status !== 'skipped').map(t => `- ${t.title}`) || []),
+    ...(args.tasks.filter(t => t.status !== 'done' && t.status !== 'skipped').map(t => `- ${t.title}${isWaiting(t, args.date) ? ` (later: ${laterText(t)})` : ''}`) || []),
     '',
   ].join('\n')
 }
@@ -924,7 +949,7 @@ const TODO_STATUS: Record<string, Status> = { pending: 'todo', in_progress: 'doi
  * a card the board moved too early. */
 export function setCard(t: Task, to: Status | undefined, now: number): Task {
   if (!to || to === t.status) return t
-  const { startedAt, endedAt: _ended, ...rest } = t
+  const { startedAt, endedAt: _ended, later: _later, until: _until, ...rest } = t
   if (to === 'todo') return { ...rest, status: to }
   return { ...rest, status: to, startedAt: startedAt ?? now, ...(to === 'done' || to === 'skipped' ? { endedAt: now } : {}) }
 }
@@ -943,11 +968,28 @@ export function agentCard(tasks: Task[], hints: string[], now: number): { tasks:
   return named ? { id: named.id, tasks: tasks.map(t => (t.id === named.id ? setCard(t, 'doing', now) : t)) } : { id: null, tasks }
 }
 
-/** `Todo: <title>`, `Done: <title>` and `Skip: <title>` lines in a reply, the board marks for a chat that has no task
+/** True for an open card that cannot be worked on yet: its day has not come, or it waits for something with no day. */
+export const isWaiting = (t: Task, today: string): boolean => t.status === 'todo' && (t.until ? today < t.until : Boolean(t.later))
+export const laterText = (t: Task): string => [t.until, t.later].filter(Boolean).join(' · ')
+
+/** What a card waits for, from free text: a real YYYY-MM-DD in it is the day, the rest is the reason. */
+export function parseLater(raw: unknown): { later?: string; until?: string } {
+  const text = String(raw ?? '').trim()
+  const day = /\b\d{4}-\d{2}-\d{2}\b/.exec(text)?.[0]
+  const until = day && !Number.isNaN(Date.parse(day)) ? day : undefined
+  const later = clip((until ? text.replace(until, '') : text).replace(/^\W*(?:(?:after|on|from|until)\W*)?$|^[\s,;:·-]+|[\s,;:·-]+$/gi, '').trim(), 60)
+  return { ...(later ? { later } : {}), ...(until ? { until } : {}) }
+}
+
+/** `Todo: <title>`, `Done: <title>`, `Skip: <title>` and `Later: <title> (what it waits for)` lines in a reply, the board marks for a chat that has no task
  * tools. Skip closes work that was dropped on purpose, so it leaves Todo without counting as done. */
-export function boardMarks(answer: unknown): { todo: string[]; done: string[]; skip: string[] } {
-  const out = { todo: [] as string[], done: [] as string[], skip: [] as string[] }
+export type LaterMark = { title: string; later?: string; until?: string }
+export function boardMarks(answer: unknown): { todo: string[]; done: string[]; skip: string[]; later: LaterMark[] } {
+  const out = { todo: [] as string[], done: [] as string[], skip: [] as string[], later: [] as LaterMark[] }
   for (const line of String(answer ?? '').split('\n')) {
+    const wait = /^\s*(?:[-*]\s*)?`?later:\s*(.+?)(?:\s*\(([^()]*)\))?`?\s*$/i.exec(line)
+    // a card marked Later must wait for something, or nothing could tell when it is ready
+    if (wait) out.later.push({ title: wait[1]!.trim(), ...(wait[2]?.trim() ? parseLater(wait[2]) : { later: 'later' }) })
     const m = /^\s*(?:[-*]\s*)?`?(todo|done|skip|skipped):\s*(.+?)`?\s*$/i.exec(line)
     if (m) out[m[1]!.toLowerCase().startsWith('skip') ? 'skip' : (m[1]!.toLowerCase() as 'todo' | 'done')].push(m[2]!.trim())
   }
@@ -955,8 +997,9 @@ export function boardMarks(answer: unknown): { todo: string[]; done: string[]; s
 }
 
 /** Applies reply marks: a Todo title not on the board is added, a Done title closes its card (or is added as done),
- * a Skip title closes its card as skipped (a Skip for a card not on the board changes nothing). */
-export function applyMarks(tasks: Task[], marks: { todo: string[]; done: string[]; skip?: string[] }, now: number): Task[] {
+ * a Skip title closes its card as skipped (a Skip for a card not on the board changes nothing), a Later title makes
+ * its open card wait (or is added waiting). */
+export function applyMarks(tasks: Task[], marks: { todo: string[]; done: string[]; skip?: string[]; later?: LaterMark[] }, now: number): Task[] {
   let out = tasks
   const add = (title: string, status: Status) => {
     const id = Math.max(0, ...out.map(t => t.id)) + 1
@@ -968,6 +1011,10 @@ export function applyMarks(tasks: Task[], marks: { todo: string[]; done: string[
     else add(title, 'done')
   }
   for (const title of marks.skip ?? []) out = out.map(t => (sameTitle(t.title, title) && t.status !== 'done' ? setCard(t, 'skipped', now) : t))
+  for (const { title, ...wait } of marks.later ?? []) {
+    if (!out.some(t => sameTitle(t.title, title))) add(title, 'todo')
+    out = out.map(t => (t.status === 'todo' && sameTitle(t.title, title) ? { ...t, later: undefined, until: undefined, ...wait } : t))
+  }
   return out
 }
 
@@ -978,7 +1025,7 @@ Return ONLY one JSON object, no prose: {"done":number[],"skip":number[],"todo":s
 - done: the answer says this card's work is finished (done, fixed, pushed, deployed, verified, answered).
 - skip: the answer says this card's work was not done and is not being done now (blocked, denied, dropped, left to the person, not needed).
 - skip too: the answer says it took the request to mean other work than a card names, and did that other work instead. Such a card belongs to a plan the answer did not follow.
-- Leave out any card the answer does not settle, or that work still running will settle. When unsure, leave it out.
+- Leave out any card the answer does not settle, that work still running will settle, or that only waits for a date or an event. When unsure, leave it out.
 - todo: work the answer says the assistant itself still has to do and no open card names. At most 3 titles, each under 9 plain words. Never what only the person can do, what is already done, or what the answer merely offers. Most answers leave this empty.`
 
 export const judgePrompt = (answer: string, cards: Task[]): string =>
@@ -1009,46 +1056,61 @@ export const statusOfTask = (status: unknown): Status | undefined => TODO_STATUS
 
 // ------------------------------------------------------------ carry on
 // Contract: when a turn ends with open cards and nothing waits on the person, the deck sends the next message itself.
-// Invariants: never past `max` sends for one typed request, never after two sends that closed no card, never in save
-// mode, never while other work runs; a typed message starts the count over. Each turn's answer is kept in a notes
-// file, and the run ends with one report written from it.
-export const CONTINUE_SYSTEM = `You decide whether an AI coding agent that just stopped should keep going without its person. You get its final answer and the board's open cards (one per line, "id: title").
-Return ONLY one JSON object, no prose: {"go":boolean,"why":string}
-- go=true only when the open cards name work that is left, the next step is plain from the answer and the cards, and nothing in the answer waits on the person.
+// Invariants: never past `max` sends for one typed request, never after a send that closed no card, never in save
+// mode, never while other work runs (background jobs wake the chat themselves), and only cards that can be worked on
+// today are sent; a typed message starts the count over. Each turn's answer is kept in a notes file, and a run that
+// closed REPORT_AFTER cards ends with one report written from it.
+export const CONTINUE_SYSTEM = `You decide whether an AI coding agent that just stopped should keep going without its person. You get today's date, its final answer and the board's open cards (one per line, "id: title").
+Return ONLY one JSON object, no prose: {"go":boolean,"why":string,"now":number[],"later":[{"id":number,"until":"YYYY-MM-DD","why":string}]}
+- now: ids of the cards the agent itself can work on and finish today. A card that waits is never here.
+- later: cards that wait for a date, an event such as a release or an upload, a result still on its way, or something only the person can do. until: the first day it can be worked on, only when the card or the answer gives one, else leave it out. why: what it waits for, 6 words or fewer.
+- A card in doubt goes in neither list.
+- go=true only when now is not empty, the next step is plain from the answer and the cards, and nothing in the answer waits on the person.
 - go=false when the answer asks the person anything, offers a choice, waits for a yes, needs something only they can do or give (a login, a password, a screenshot, a device, a decision), or reports a blocker it could not get past.
 - go=false when the next step would push, publish, release, send, delete, pay, or otherwise go live or be hard to undo, unless the person already asked for exactly that.
 - go=false when the open cards are checks only the person can make, and whenever unsure.
 - why: 8 words or fewer.`
 
 /** The judge's reply; a broken or missing reply stops the run. */
-export function parseContinue(raw: unknown): { go: boolean; why: string } {
+export type Verdict = { go: boolean; why: string; now: number[]; later: ({ id: number } & Omit<LaterMark, 'title'>)[] }
+export function parseContinue(raw: unknown): Verdict {
+  const none: Verdict = { go: false, why: 'no verdict', now: [], later: [] }
   const text = String(raw ?? '')
   const start = text.indexOf('{')
   const end = text.lastIndexOf('}')
-  if (start < 0 || end <= start) return { go: false, why: 'no verdict' }
+  if (start < 0 || end <= start) return none
   try {
     const data = JSON.parse(text.slice(start, end + 1))
-    return { go: data?.go === true, why: clip(String(data?.why ?? ''), 80) }
+    const later = (Array.isArray(data?.later) ? data.later : [])
+      .filter((x: any) => Number.isInteger(x?.id))
+      .map((x: any) => ({ id: x.id as number, ...parseLater(`${x.until ?? ''} ${x.why ?? ''}`) }))
+      .filter((x: { later?: string; until?: string }) => x.later || x.until)
+    const waits = new Set(later.map((x: { id: number }) => x.id))
+    const now = (Array.isArray(data?.now) ? data.now : []).filter((id: unknown): id is number => Number.isInteger(id) && !waits.has(id))
+    return { go: data?.go === true && now.length > 0, why: clip(String(data?.why ?? ''), 80), now, later }
   } catch {
-    return { go: false, why: 'no verdict' }
+    return none
   }
 }
 
+/** A run that closed fewer cards than this ends without a report: its last answer already says it all. */
+export const REPORT_AFTER = 2
+
 /** Why the deck may not send the next message itself, or '' when it may ask the judge. */
-export function continueBlock(a: { open: number; sent: number; max: number; stalled: number; isSaving: boolean; isBusy: boolean }): string {
-  if (!a.open) return 'board empty'
+export function continueBlock(a: { open: number; sent: number; max: number; isStalled: boolean; isSaving: boolean; isBusy: boolean }): string {
+  if (!a.open) return 'no card can be worked on now'
   if (a.isBusy) return 'other work still running'
   if (a.sent >= a.max) return `${a.max} automatic steps reached`
-  if (a.stalled >= 2) return 'two steps closed no card'
+  if (a.isStalled) return 'the last step closed no card'
   if (a.isSaving) return 'usage limit near'
   return ''
 }
 
 export const continuePrompt = (open: string[], notes: string, n: number, max: number): string =>
   [
-    `Command Deck (automatic step ${n} of ${max}): nothing in your last answer waits on the person, so carry on with the open cards:`,
+    `Command Deck (automatic step ${n} of ${max}): carry on with the cards that can be worked on now:`,
     ...open.map(t => `- ${t}`),
-    'Work through as many as you can in this turn. End with a "Done: <title>" line for each card finished and "Skip: <title>" for each dropped on purpose.',
+    'Work through as many as you can in this turn. End with a "Done: <title>" line for each card finished, "Skip: <title>" for each dropped on purpose and "Later: <title> (YYYY-MM-DD, or what it waits for)" for each that has to wait.',
     'Stop and ask before anything that pushes, publishes, releases, sends, deletes, pays or cannot be undone, and when only the person can answer.',
     `Your earlier answers in this run are kept in ${notes}; do not repeat them.`,
   ].join('\n')
