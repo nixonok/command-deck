@@ -1,167 +1,58 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import * as F from './flight'
 import * as L from './lib'
-import * as G from './guidelines'
-import { drawLive } from './panels'
-import { agentStepEnded, agentStepStarted, appended, callBegan, callEnded, callOver, checked, compacted, completed, getCards, mainStepEnded, mainStepStarted, noteMode, offered, readMono, resetLive, safe, spawned, turnStarted } from './watch'
-import type { CtxPart, CtxServer, GitInfo, Hist, Learn, Limits, Savings, Task } from '../types'
+import type { Check, GitInfo, LaterItem, Limits } from '../types'
 
 const PANE = 'command-deck'
-// absolute once load() has run: a relative path would follow the shell's working directory and scatter .claude folders through the project
-let DIR = '.claude/deck'
-// from plugin.json at load, so the pane shows which build is running; empty when it cannot be read
-let VERSION = ''
+// a pattern, because the generated tool types list only tools that were connected when they were written
+const LATER = /^mcp__command-deck__later$/
 
-const tasksA = atom({ plugin: 'command-deck', key: 'tasks' } as const, [] as Task[])
-const usageA = atom({ plugin: 'command-deck', key: 'usage' } as const, {} as Record<string, number>)
-const savingsA = atom({ plugin: 'command-deck', key: 'savings' } as const, L.ZERO_SAVINGS)
 const gitA = atom({ plugin: 'command-deck', key: 'git' } as const, null as GitInfo | null)
-// RTK runs outside the chat, so its state and today's savings come from its own CLI; null until first checked
-const rtkA = atom({ plugin: 'command-deck', key: 'rtk' } as const, null as { state: L.ToolState; saved: number } | null)
 const limitsA = atom({ plugin: 'command-deck', key: 'limits' } as const, { ctxWindow: 0, ctxPct: 0 } as Limits)
-const tipA = atom({ plugin: 'command-deck', key: 'tip' } as const, 0)
-// a clean waiting for the person's yes or skip; the handoff is already written when this is set
-type CleanAsk = { path: string; first: string; carry?: string; shed: number }
-const learnA = atom({ plugin: 'command-deck', key: 'learn' } as const, null as Learn | null)
-const histA = atom({ plugin: 'command-deck', key: 'history' } as const, [] as Hist[])
-const orderA = atom({ plugin: 'command-deck', key: 'order' } as const, null as string[] | null)
-// Git and History start minimized; the person can open them and the choice is kept
-const minA = atom({ plugin: 'command-deck', key: 'min' } as const, { GIT: true, HISTORY: true, 'DEAD WEIGHT': true } as Record<string, boolean>)
-// arrange mode shows the move buttons on every section; off, a section header holds only its fold button
-const arrangeA = atom({ plugin: 'command-deck', key: 'arrange' } as const, false)
-// the effort level the deck is sending this turn's requests with; '' when it leaves the session's own level
-const effortA = atom({ plugin: 'command-deck', key: 'effort' } as const, '')
-// the verify gate: what the last check said, or a command waiting for the person's yes
-type Verify = { state: 'idle' | 'ask' | 'running' | 'pass' | 'fail'; command: string; note?: string }
-const verifyA = atom({ plugin: 'command-deck', key: 'verify' } as const, { state: 'idle', command: '' } as Verify)
-// what each effort level cost today (turns, output tokens, turns that ran long)
-const effortStatsA = atom({ plugin: 'command-deck', key: 'effortStats' } as const, {} as Record<string, L.EffortStat>)
-// a typed message that reads like a correction, waiting for the person's answer; `rule` is the drafted text once
-// they pressed Save, shown before anything is kept
-type Hint = { text: string; before: string; dir: string; rule?: string }
-const hintA = atom({ plugin: 'command-deck', key: 'hint' } as const, null as Hint | null)
-// dead weight: this project's book, and the keys this chat started without (fixed for the chat, so the prompt cache holds)
-type WeightView = { book: L.WeightBook; pruned: string[] }
-const weightA = atom({ plugin: 'command-deck', key: 'weight' } as const, { book: L.newBook(0), pruned: [] } as WeightView)
-const LEARN = 'command-deck-learn'
+const checkA = atom({ plugin: 'command-deck', key: 'check' } as const, { state: 'idle', command: '' } as Check)
+const laterA = atom({ plugin: 'command-deck', key: 'later' } as const, [] as LaterItem[])
 
-let isNudged = false
-let isCompacting = false
-// the context passed autoFreshPct: the next typed message moves to a fresh chat (never mid-turn, never before the
-// person has read the last answer)
-let isFreshDue = false
-// the main agent's last reply, kept for the handoff because a clear wipes it from the screen
-let lastAnswer = ''
-// the person's last typed messages, word for word, for the handoff: a summary alone can drop which item of a
-// multi-step request was in hand
-const recentAsks: string[] = []
-// carry on: the deck's own sends since the last typed message, the open cards at the last send, and the run's notes
-// file; a typed message starts a new one (the object is replaced, so work begun for the old run can tell it is stale)
-// `held` is the notes not yet on disk: a file is written only for a run the deck itself carried on
-// the to-do list on its way into the fresh chat the deck is opening (a new chat has a new id, so nothing is stored for it yet)
-let boardCarry: Task[] | null = null
-// `closed` is the closed cards at the last answer, `closedBefore` those at the deck's first own send
-type Run = { sent: number; closed: number; closedBefore: number; steps: number; notes: string; held: string; isWrapUp: boolean; isOver: boolean }
-const newRun = (): Run => ({ sent: 0, closed: 0, closedBefore: 0, steps: 0, notes: '', held: '', isWrapUp: false, isOver: false })
-let run = newRun()
-// prompt cache: estimated from the clock (the server is never asked), see lib.ts coldCheck
-let lastTouch = 0
-let lastReal = 0
-// smart tool deferral: servers whose tools sit behind ToolSearch for this chat (reversible with /command-deck tools off)
-let deferServers = new Set<string>()
-const usedServers = new Set<string>()
-let toolsOn = true
-let warmUntil = 0
-let isPinging = false
-let isTurnLive = false
-// shells, monitors and other work the engine says still runs behind the chat, as of the last answer
-let backgroundJobs = 0
-let coldWarned = false
-// graft: the repo has an index (fixed at session start, so the system prompt line never changes mid-chat)
-let hasGraft = false
-let graftUsedTurn = false
-let graftNudgedTurn = false
-let graftNudges = 0
-// effort routing: the level picked for the current request (kept across short follow-ups), a level the person
-// named, the level of the last main request, and what each model family proved about changing levels
-let turnEffort: L.Effort | undefined
-let namedLevel: L.Effort | undefined
-// per model family: a switch of model starts clean, so the new family's first request is never read as a level change
-let lastStep: Record<string, { sent?: string; session?: string }> = {}
-let effortTrust: Record<string, L.EffortTrust> = {}
-// caveman: the person's "normal mode" turns the reminder and the count off for the rest of the chat
-let isCavemanOff = false
-// the project, read once at session start: a Unity project, its guards, and the notes a new chat is told
+// the person's own message: typed in a terminal, sent from a phone, or handed over by the app that hosts the session (the desktop app)
+const TYPED = new Set(['composer', 'bridge', 'sdk'])
+const isFromPerson = (e: { origin?: { kind?: string } }): boolean => TYPED.has(String(e.origin?.kind))
+
+let cfg: Record<string, unknown> = {}
+const isOn = (key: string): boolean => Number(cfg[key] ?? 1) > 0
+
+// the project, read once at session start
+let ROOT = ''
+const dir = () => (ROOT ? `${ROOT}/.claude/deck` : '.claude/deck')
 let isUnity = false
+let isWindows = false
 let guards: L.Guard[] = []
-let projectNotes = ''
-// verify gate: files changed this turn, a check in flight, a failure waiting for the next typed message
-let editedTurn = false
-let csEditedTurn = false
-let isVerifying = false
-let verifyAgain = false
-let verifySends = 0
-let verifyNote = ''
+// fixed for the chat: a system prompt that changed mid-chat would rewrite the prompt cache
+let isShort = false
+let isShortMuted = false
+
+// this conversation: a /clear starts a new one, and a check begun in the old one must not speak in the new one
+let chat = 0
+let isTurnLive = false
+let lastAnswer = ''
+const recentAsks: string[] = []
+
+// proof check: what changed this turn, a check in flight, a failure waiting for the next typed message
+let edited = false
+let editedCs = false
+let ranShell = false
+let turnStart: Promise<L.Print | null> = Promise.resolve(null)
+let isChecking = false
+let checkAgain = false
+let sends = 0
+let lastFail = ''
+let pendingFail = ''
+// the last failure as Claude would read it, for the pane's Fix it button
+let failNote = ''
+
 // Unity MCP: calls that got no answer in a row (three and the deck stops asking); when Play was last seen off
 let unityMisses = 0
 let playClearAt = 0
-// the editor version the project is made with, read once at session start ('' outside Unity)
-let unityVersion = ''
-// rules already given, by agent and file type, so each is paid for once
-const rulesSent = new Set<string>()
-// stuck detector: the last failure of each agent and how often it repeated
-const fails = new Map<string, { key: string; n: number }>()
-// the level the turn's main requests went out at, for the effort record
-let turnSent: string | undefined
-let statsDay = ''
-let cfg: Record<string, unknown> = {}
 
-function opt(name: string, fallback: number): number {
-  const v = Number(cfg[name])
-  return Number.isFinite(v) ? v : fallback
-}
-
-// ------------------------------------------------------------ persistence
-// finished tasks are copied into a log that survives /clear, a new plan and /command-deck clear
-async function archive($: any) {
-  try {
-    const now = await $.clock.now()
-    const done = (await read($, tasksA)).filter(t => t.status === 'done' || t.status === 'failed' || t.status === 'skipped')
-    if (!done.length) return
-    const have = await read($, histA)
-    const seen = new Set(have.map(entry => `${entry.at}|${entry.title}`))
-    const add = done
-      .map(t => ({ at: t.endedAt ?? t.startedAt ?? now, title: t.title, tier: t.tier, status: t.status as string, tokens: t.tokens }))
-      .filter(entry => !seen.has(`${entry.at}|${entry.title}`))
-    if (!add.length) return
-    const next = [...have, ...add].slice(-200)
-    await update($, histA, () => next)
-    await $.store.set('deck.history', next)
-    await appendHistoryFile($, add)
-  } catch {
-    /* history is a convenience */
-  }
-}
-
-// the full history (the store keeps only the latest 200) is appended to a file so it can be opened as a whole
-const histFile = () => `${DIR}/history.md`
-async function appendHistoryFile($: any, items: { at: number; title: string; tier: string; status: string }[]) {
-  try {
-    const prev = (await $.fs.exists(histFile())) ? String(await $.fs.read(histFile())) : '# Command Deck history\n\n'
-    const lines = items.map(entry => `- ${new Date(entry.at).toISOString().slice(0, 16).replace('T', ' ')} [${entry.tier}] ${entry.status}: ${entry.title}`)
-    await $.fs.write(histFile(), `${prev.endsWith('\n') ? prev : `${prev}\n`}${lines.join('\n')}\n`)
-  } catch {
-    /* history is a convenience */
-  }
-}
-
-// lasting project facts, gathered at each handoff and carried into every later one
-const memoryFile = () => `${DIR}/memory.md`
-const rootDir = () => DIR.replace(/\.claude\/deck$/, '')
-
-/** A project file's text, or '' when it is missing or cannot be read. */
 async function readFile($: any, path: string): Promise<string> {
   try {
     return (await $.fs.exists(path)) ? String(await $.fs.read(path)) : ''
@@ -170,32 +61,104 @@ async function readFile($: any, path: string): Promise<string> {
   }
 }
 
-// ------------------------------------------------------------ verify gate
-// Contract: after a turn that changed files, the project's check runs once in the background. Invariants: only a
-// command the person allowed (that exact text, for this project) is ever run; one check at a time, a change that lands
-// meanwhile runs one more; a failure reaches the model at most VERIFY_MAX_SENDS times per typed message.
-async function verifyFor($: any): Promise<{ command: string; isAllowed: boolean; isRefused: boolean }> {
-  const command = L.verifyCommand(await readFile($, `${DIR}/verify.txt`))
-  const ok = ((await $.store.get('deck.verifyOk').catch(() => undefined)) as Record<string, string> | undefined) ?? {}
-  const no = ((await $.store.get('deck.verifyNo').catch(() => undefined)) as Record<string, string> | undefined) ?? {}
-  return { command, isAllowed: Boolean(command) && ok[DIR] === command, isRefused: Boolean(command) && no[DIR] === command }
+async function load($: any) {
+  ROOT = String((await Promise.resolve($.session.root()).catch(() => '')) ?? '').replace(/\/$/, '')
+  isWindows = await Promise.resolve($.session.machine()).then((m: any) => /^windows/i.test(String(m?.sysname))).catch(() => false)
+  isUnity = await Promise.resolve($.fs.exists(`${ROOT}/ProjectSettings/ProjectVersion.txt`)).then(Boolean).catch(() => false)
+  guards = L.parseGuards(await readFile($, `${dir()}/guards.md`))
+  unityMisses = 0
+  playClearAt = 0
+  // 1.x kept short replies always on: a person who comes from it (it wrote deck.weight in every chat) keeps them
+  const short = await $.store.get('deck.short').catch(() => undefined)
+  isShort = short === undefined ? Boolean(await $.store.get('deck.weight').catch(() => undefined)) : Boolean(short)
+  newChat()
+  await update($, checkA, () => ({ state: 'idle' as const, command: '' }))
+  await refreshLater($)
 }
 
-// `shown` is the command the pane showed: the yes or no is for that text and no other. A file that changed since
-// (an edit, a pull) is asked about again, never allowed on the old answer.
-async function answerVerify($: any, shown: string, isYes: boolean) {
-  const { command } = await verifyFor($)
-  if (!shown || command !== shown) {
-    await update($, verifyA, () => (command ? { state: 'ask' as const, command } : { state: 'idle' as const, command: '' }))
-    return
+function newChat() {
+  chat += 1
+  isTurnLive = false
+  isShortMuted = false
+  edited = editedCs = ranShell = false
+  sends = 0
+  lastFail = pendingFail = failNote = lastAnswer = ''
+  recentAsks.length = 0
+}
+
+// ------------------------------------------------------------ git and limits
+async function refreshGit($: any) {
+  try {
+    const r = await $.process.run(['git', '--no-optional-locks', 'status', '--porcelain=v1', '-b'], ROOT ? { cwd: ROOT } : {})
+    await update($, gitA, () => (r.exitCode === 0 ? L.parseGit(String(r.stdout)) : null))
+  } catch {
+    await update($, gitA, () => null)
   }
-  const key = isYes ? 'deck.verifyOk' : 'deck.verifyNo'
-  const have = ((await $.store.get(key).catch(() => undefined)) as Record<string, string> | undefined) ?? {}
-  await $.store.set(key, { ...have, [DIR]: shown })
-  await update($, verifyA, () => ({ state: 'idle' as const, command: shown }))
-  if (isYes) void runVerify($, true).catch(() => undefined)
 }
 
+async function applyUsage($: any, u: any) {
+  const limit = (kind: string) => {
+    const r = u?.rateLimits?.find((x: any) => x.kind === kind)
+    return r ? { pct: Number(r.percentUsed) || 0, resetsAt: r.resetsAt } : undefined
+  }
+  const ctx = u?.context ?? {}
+  await update($, limitsA, () => ({
+    fiveHour: limit('five_hour'),
+    sevenDay: limit('seven_day'),
+    ctxTokens: ctx.tokens,
+    ctxWindow: ctx.window ?? 0,
+    ctxPct: ctx.percent ?? (ctx.tokens && ctx.window ? (ctx.tokens / ctx.window) * 100 : 0),
+  }))
+}
+
+// ------------------------------------------------------------ later
+// Contract: the file is the list. A change reads it fresh, edits one line and writes it back, one change at a time.
+async function refreshLater($: any) {
+  const items = L.sortLater(L.parseLater(await readFile($, `${dir()}/later.md`)))
+  await update($, laterA, () => items)
+  return items
+}
+let laterWrites: Promise<unknown> = Promise.resolve()
+function editLater($: any, change: (file: string) => string | null): Promise<boolean> {
+  const path = `${dir()}/later.md`
+  const done = laterWrites.then(async () => {
+    // a list that is there but cannot be read must fail here: written back as empty it would be lost
+    const before = (await $.fs.exists(path)) ? String(await $.fs.read(path)) : ''
+    const after = change(before)
+    if (after === null) return false
+    if (after !== before) await $.fs.write(path, after)
+    await refreshLater($)
+    return true
+  })
+  laterWrites = done.catch(() => undefined)
+  return done
+}
+
+/** One change to the list, for the tool and the command alike. The text says what happened or what was wrong with the input. */
+async function laterAction($: any, a: { action?: unknown; title?: unknown; date?: unknown; waitsFor?: unknown }): Promise<{ text: string; isError?: boolean }> {
+  const title = String(a.title ?? '').trim()
+  if (a.action === 'add') {
+    const date = String(a.date ?? '').trim()
+    const waitsFor = String(a.waitsFor ?? '').trim()
+    if (!title) return { text: 'Give the item a title.', isError: true }
+    if (date && !L.isDate(date)) return { text: `"${date}" is not a date. Use YYYY-MM-DD.`, isError: true }
+    const item: LaterItem = { title, ...(date ? { date } : waitsFor ? { waitsFor } : {}) }
+    await editLater($, file => L.addLater(file, item))
+    return { text: `Kept for later: ${L.laterLine(item)}` }
+  }
+  if (a.action === 'done') {
+    const isGone = await editLater($, file => L.removeLater(file, title))
+    return isGone ? { text: `Off the later list: ${title}` } : { text: `No item is called "${title}". The list:\n${await laterText($)}`, isError: true }
+  }
+  return { text: await laterText($) }
+}
+async function laterText($: any): Promise<string> {
+  const items = await refreshLater($)
+  const today = L.dayKey(await $.clock.now())
+  return items.map((i, n) => `${n + 1}. ${L.laterLine(i)}${L.isDue(i, today) ? ' · due' : ''}`).join('\n') || 'Nothing on the later list.'
+}
+
+// ------------------------------------------------------------ Unity, through the Unity MCP's own tools
 // A call to the Unity MCP that cannot hang a hook: an editor that does not answer in time counts as a miss. Three
 // misses in a row and the deck stops asking for this chat (no Unity MCP here); any answer starts the count again, so
 // one dropped call while Unity reloads its scripts turns nothing off.
@@ -269,2093 +232,517 @@ async function unityCompile($: any): Promise<{ what: string; output: string } | 
   return isAsked && !c.isCompiling ? 'clean' : 'unknown'
 }
 
-async function runVerify($: any, isForced = false) {
-  if (opt('verifyGate', 1) <= 0) return
-  if (isVerifying) {
-    verifyAgain = true
+// ------------------------------------------------------------ proof check
+// Contract: after a turn that changed the project's files, its check runs once in the background. Invariants: only a
+// command the person allowed (that exact text, for this project) is ever run; one check at a time, a change that lands
+// meanwhile runs one more; a pass says nothing to the model; a failure reaches it at most MAX_SENDS times per typed
+// message and never twice in a row with the same output; a run the person asked for only shows its result; a check that
+// could not run is neither a pass nor a failure.
+async function readChoice($: any, key: 'deck.verifyOk' | 'deck.verifyNo'): Promise<Record<string, string>> {
+  return ((await $.store.get(key).catch(() => undefined)) as Record<string, string> | undefined) ?? {}
+}
+async function findCheck($: any): Promise<{ command: string; isAllowed: boolean; isRefused: boolean }> {
+  let command = L.checkCommand(await readFile($, `${dir()}/verify.txt`))
+  if (!command && !isUnity) {
+    const names = ((await $.fs.list(ROOT || '.').catch(() => [])) as { name: string }[]).map(f => f.name)
+    const files: Record<string, string> = {}
+    for (const n of L.DETECT_READS) if (names.includes(n)) files[n] = await readFile($, ROOT ? `${ROOT}/${n}` : n)
+    command = L.detectCheck(names, files)
+  }
+  return {
+    command,
+    isAllowed: Boolean(command) && (await readChoice($, 'deck.verifyOk'))[dir()] === command,
+    isRefused: Boolean(command) && (await readChoice($, 'deck.verifyNo'))[dir()] === command,
+  }
+}
+
+const setCheck = ($: any, c: Check) => update($, checkA, () => c)
+
+// `shown` is the command the pane showed: the yes or no is for that text and no other. A command that changed since
+// (an edit, a pull) is asked about again, never allowed on the old answer.
+async function answerCheck($: any, shown: string, isYes: boolean) {
+  const { command } = await findCheck($)
+  if (!shown || command !== shown) {
+    await setCheck($, command ? { state: 'ask', command } : { state: 'idle', command: '' })
     return
   }
-  isVerifying = true
+  const key = isYes ? 'deck.verifyOk' : 'deck.verifyNo'
+  await $.store.set(key, { ...(await readChoice($, key)), [dir()]: shown })
+  await setCheck($, { state: 'idle', command: isYes ? shown : '' })
+  if (isYes) await runCheck($, { isUnityToo: false })
+}
+
+/** The person's own shell with its profile, so tools it puts on PATH are found when the app was not started from a terminal. */
+const shellFor = (command: string): string[] => (isWindows ? ['cmd', '/d', '/s', '/c', command] : ['/bin/sh', '-c', 'exec "${SHELL:-/bin/sh}" -lc "$1"', 'sh', command])
+
+async function runCheck($: any, o: { isUnityToo: boolean; isByHand?: boolean }) {
+  if (!isOn('verifyGate')) return
+  if (isChecking) {
+    if (o.isByHand) return
+    checkAgain = true
+    editedCs = editedCs || o.isUnityToo
+    return
+  }
+  isChecking = true
+  let isCs = o.isUnityToo
+  let isByHand = Boolean(o.isByHand)
+  const mine = chat
   try {
     do {
-      verifyAgain = false
-      const wasCs = csEditedTurn
-      csEditedTurn = false
-      const compiled = isUnity && wasCs ? await unityCompile($) : 'unknown'
-      let failure: { what: string; exitCode?: number; output: string } | null = typeof compiled === 'object' ? compiled : null
-      const v = await verifyFor($)
-      let isChecked = compiled !== 'unknown'
-      if (!failure && v.command && !v.isAllowed) {
-        // never run on the file's say-so: the person allows this exact command once, in the pane
-        const was = await read($, verifyA)
-        if (!v.isRefused && !(was.state === 'ask' && was.command === v.command)) {
-          await update($, verifyA, () => ({ state: 'ask' as const, command: v.command }))
-          $.ui.toast(`Command Deck can run "${v.command}" after code changes. Allow it in the pane.`)
-        }
-      } else if (!failure && v.isAllowed) {
-        isChecked = true
-        await update($, verifyA, () => ({ state: 'running' as const, command: v.command }))
-        try {
-          const r = await $.process.run(['/bin/sh', '-c', v.command], { cwd: rootDir() || undefined, timeoutMs: 600_000 })
-          if (r.exitCode !== 0) failure = { what: v.command, exitCode: r.exitCode, output: `${r.stdout ?? ''}\n${r.stderr ?? ''}` }
-        } catch (err) {
-          failure = { what: v.command, output: `did not finish: ${String((err as Error)?.message ?? err)}` }
-        }
-      }
-      if (failure) await verifyFailed($, failure)
-      else if (isChecked) await verifyPassed($, v.isAllowed ? v.command : 'Unity compile')
-      else {
-        if (isForced && !v.command && !(isUnity && wasCs)) $.ui.toast('No verify command yet: /command-deck verify <command> sets one.')
-        // a compile that could not be proven must not sit under the last check's tick
-        if (isUnity && wasCs) await update($, verifyA, (was: Verify) => (was.state === 'pass' ? { state: 'idle' as const, command: '' } : was))
-      }
-    } while (verifyAgain)
+      checkAgain = false
+      await checkOnce($, isCs, { mine, isByHand })
+      // only a change made by Claude asks for a second round
+      isByHand = false
+      isCs = editedCs
+      editedCs = false
+    } while (checkAgain && mine === chat)
   } finally {
-    isVerifying = false
+    isChecking = false
+    checkAgain = false
   }
 }
 
-async function verifyPassed($: any, what: string) {
-  await update($, verifyA, () => ({ state: 'pass' as const, command: what }))
-  verifyNote = ''
-  // a passing check is the smoke test: its card closes once it is the only work left
-  const now = await $.clock.now()
-  const tasks = await read($, tasksA)
-  const open = tasks.filter(t => t.status === 'todo' || t.status === 'doing')
-  if (what !== 'Unity compile' && open.length === 1 && /^smoke test run/i.test(open[0]!.title)) {
-    await update($, tasksA, (l: Task[]) => l.map(t => (t.id === open[0]!.id ? { ...L.setCard(t, 'done', now), note: 'verify passed' } : t)))
-    await save($)
-    await writeProgress($)
+type Asker = { mine: number; isByHand: boolean }
+async function checkOnce($: any, isCs: boolean, by: Asker) {
+  if (isUnity && isCs) {
+    await setCheck($, { state: 'running', command: 'Unity compile' })
+    const compiled = await unityCompile($)
+    if (typeof compiled === 'object') return checkFailed($, { ...compiled, by })
+    await setCheck($, compiled === 'clean' ? { state: 'pass', command: 'Unity compile' } : { state: 'unknown', command: 'Unity compile', note: 'the editor did not answer, or is in Play mode' })
+    if (compiled === 'clean') passed()
   }
-}
-
-async function verifyFailed($: any, f: { what: string; exitCode?: number; output: string }) {
-  const text = L.verifyFailText(f.what, f.exitCode, f.output)
-  await update($, verifyA, () => ({ state: 'fail' as const, command: f.what, note: f.output.trim().split('\n').filter(Boolean).pop()?.slice(0, 120) }))
-  const isBusy = isTurnLive || isCompacting
-  if (verifySends < L.VERIFY_MAX_SENDS && !isBusy) {
-    verifySends += 1
-    $.ui.toast(`Verify failed: ${f.what}. Sent back to the model.`)
-    await $.prompt.submit({ text }).catch(() => {
-      verifyNote = text
-    })
-  } else {
-    // sent back twice already, or a turn is running: the next typed message carries it
-    verifyNote = text
-    $.ui.toast(verifySends >= L.VERIFY_MAX_SENDS ? `Verify still fails after ${L.VERIFY_MAX_SENDS} tries: ${f.what}. It rides with your next message.` : `Verify failed: ${f.what}. It rides with your next message.`)
-  }
-}
-
-// The book is edited one write at a time (each reads the store fresh, so none drops another's change) and under the
-// project the edit was made in, even if the session has moved on by the time it runs.
-let bookWrites: Promise<void> = Promise.resolve()
-function editBook($: any, change: (b: L.WeightBook) => L.WeightBook): Promise<void> {
-  const dir = DIR
-  bookWrites = bookWrites.then(async () => {
-    const all = ((await $.store.get('deck.weight')) as Record<string, unknown> | undefined) ?? {}
-    const next = change(L.asBook(all[dir], await $.clock.now()))
-    await $.store.set('deck.weight', { ...all, [dir]: next })
-    if (dir === DIR) await update($, weightA, (w: WeightView) => ({ ...w, book: next }))
-  })
-  // a failed write must not block the ones behind it
-  const done = bookWrites
-  bookWrites = bookWrites.catch(() => undefined)
-  return done
-}
-
-// a use is written once per name per chat: the store is touched a few times a session, not on every call
-const usedNow = new Set<string>()
-function markUse($: any, key: string) {
-  if (usedNow.has(key)) return
-  usedNow.add(key)
-  // the section is a hint: a lost mark is tried again on the next call
-  void Promise.resolve($.clock.now())
-    .then((at: number) => editBook($, b => ({ ...b, last: { ...b.last, [key]: at } })))
-    .catch(() => usedNow.delete(key))
-}
-
-// What this chat starts without. Contract: decided once, at the start of the chat, and never changed during it (a
-// listing that changed mid-chat would rewrite the prompt cache). Invariants: nothing is left out by itself before the
-// project was watched for the set days; an item the person put back is never left out; one the first message names
-// stays in; a press in the pane changes the next chat, not this one.
-let prunedNow = new Set<string>()
-let isListingSent = false
-const weightDays = () => opt('deadWeightDays', 7)
-const isAutoPrune = (b: L.WeightBook) => b.auto ?? opt('deadWeightPrune', 1) > 0
-
-/** What the context lists now, as the book's cost table. An item this chat left out keeps its old entry: its cost reads zero only because it is out. */
-function costsOf(limits: Limits, was: L.WeightBook['cost']): L.WeightBook['cost'] {
-  const cost: L.WeightBook['cost'] = {}
-  for (const x of limits.skillCosts ?? []) cost[L.useKey('skill', x.name)] = { name: x.name, tokens: x.tokens }
-  for (const x of limits.servers ?? []) if (!L.KEEP_SERVERS.includes(L.norm(x.server))) cost[L.useKey('mcp', x.server)] = { name: x.server, tokens: x.loaded }
-  for (const k of prunedNow) if (was[k]) cost[k] = was[k]
-  return cost
-}
-
-// ------------------------------------------------------------ corrections, goal
-// Contract: a correction becomes a rule in two presses. The first drafts the rule and shows it; the second keeps
-// exactly the text shown. Invariants: nothing is written that the person did not see; one bullet per rule (a repeat
-// adds nothing); a model that fails or finds no rule shows the person's own words instead; the hint is gone after
-// Keep or No, so a further press does nothing; the file is the one of the project the hint was raised in.
-async function draftRule($: any, shown: string) {
-  const hint = await read($, hintA)
-  if (!hint || hint.rule || hint.text !== shown) return
-  let raw = ''
-  try {
-    const r = await $.model.complete({ model: 'haiku', system: L.RULE_SYSTEM, prompt: L.rulePrompt(hint.text, hint.before), maxTokens: 120, timeoutMs: 20_000 })
-    if (r.isAnswered) {
-      await addUsage($, 'haiku', { ...r.usage, model: 'haiku' })
-      raw = String(r.text ?? '')
-    }
-  } catch {
-    /* the person's own words are offered instead */
-  }
-  const rule = L.parseRule(raw, hint.text)
-  // a newer correction, or a No, came in while the rule was written: this draft is dropped
-  await update($, hintA, (h: Hint | null) => (h && h.text === shown && !h.rule ? { ...h, rule } : h))
-}
-
-async function keepRule($: any, shown: string) {
-  const hint = await read($, hintA)
-  if (!hint || !hint.rule || hint.rule !== shown) return
-  await update($, hintA, () => null)
-  const path = `${hint.dir}/conventions.md`
-  try {
-    const before = await readFile($, path)
-    const after = L.addRule(before, hint.rule)
-    if (after === before) {
-      $.ui.toast('That rule is already kept.')
-      return
-    }
-    await $.fs.write(path, after)
-    $.ui.toast('Rule kept for new chats (.claude/deck/conventions.md).')
-  } catch (err) {
-    $.ui.toast(`Could not save the rule: ${String((err as Error)?.message ?? err)}`)
-  }
-}
-
-async function openHistoryFolder($: any) {
-  try {
-    if (!(await $.fs.exists(histFile()))) await $.fs.write(histFile(), '# Command Deck history\n')
-    const dir = DIR
-    // macOS, Linux, then Windows: the first opener that exits cleanly wins
-    let ok = false
-    for (const opener of ['open', 'xdg-open', 'explorer']) {
-      const r = await $.process.run([opener, dir]).catch(() => null)
-      if (r && (r.exitCode === 0 || opener === 'explorer')) {
-        ok = true
-        break
-      }
-    }
-    if (!ok) throw new Error('no folder opener found')
-    $.ui.toast('Opened the history folder')
-  } catch (err) {
-    $.ui.toast(`Could not open the folder: ${String((err as Error)?.message ?? err)}`)
-  }
-}
-
-// The board belongs to one chat. It was once kept under one key for every chat and project, so each chat loaded and
-// overwrote the others' cards: work finished elsewhere sat in Todo here for good, with no answer here to close it.
-// Invariant: a chat reads and writes only the board under its own session id.
-const BOARD_DAYS = 14
-async function boardKeys($: any): Promise<{ id: string; tasks: string }> {
-  let id = 'none'
-  try {
-    id = String((await $.session.id()) || 'none')
-  } catch {
-    /* no id: this process keeps its own board under 'none' */
-  }
-  return { id, tasks: `deck.tasks.${id}` }
-}
-
-async function save($: any) {
-  await archive($)
-  try {
-    const key = await boardKeys($)
-    await $.store.set(key.tasks, await read($, tasksA))
-    await $.store.set(await savingsKey($), await read($, savingsA))
-  } catch {
-    /* the store is a convenience; the dated files are the record */
-  }
-}
-
-const DEFAULT_ORDER = ['MAIN', 'BOARD', 'GATE', 'ARCHITECT', 'TURN', 'LOG', 'USAGE', 'MODELS', 'SAVED', 'WEIGHT', 'GIT', 'TIPS', 'HISTORY']
-// the live sections: a connector runs between two of these that sit one above the other
-const LINKED = new Set(['GATE', 'ARCHITECT', 'TURN'])
-
-// the saved order, healed: unknown ids dropped, and a new id set right after the one it follows by default, so an
-// old layout never hides a section nor sends a new one to the bottom
-function fullOrder(saved: string[] | null): string[] {
-  const out = (saved ?? []).filter(id => DEFAULT_ORDER.includes(id))
-  DEFAULT_ORDER.forEach((id, i) => {
-    if (!out.includes(id)) out.splice(i ? out.indexOf(DEFAULT_ORDER[i - 1]!) + 1 : 0, 0, id)
-  })
-  return out
-}
-
-// savings are kept per day, so the section shows today only; a new day starts from zero
-let savingsDay = ''
-async function savingsKey($: any) {
-  savingsDay = L.dayKey(await $.clock.now())
-  return `deck.savings.${savingsDay}`
-}
-
-async function todayKey($: any) {
-  return `deck.usage.${L.dayKey(await $.clock.now())}`
-}
-
-async function load($: any) {
-  try {
-    DIR = `${String(await $.session.root()).replace(/\/$/, '')}/.claude/deck`
-  } catch {
-    /* keep the relative default */
-  }
-  hasGraft = await $.fs.exists(`${DIR.replace(/\.claude\/deck$/, '')}graft/INDEX.md`).catch(() => false)
-  try {
-    VERSION = String(JSON.parse(String(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`))).version ?? '')
-  } catch {
-    /* no version shown */
-  }
-  effortTrust = ((await $.store.get('deck.effortTrust').catch(() => undefined)) as Record<string, L.EffortTrust> | undefined) ?? {}
-  graftNudges = 0
-  lastStep = {}
-  isCavemanOff = false
-  isUnity = await $.fs.exists(`${rootDir()}ProjectSettings/ProjectVersion.txt`).catch(() => false)
-  unityVersion = isUnity ? L.unityVersionOf(await readFile($, `${rootDir()}ProjectSettings/ProjectVersion.txt`)) : ''
-  await update($, hintA, () => null)
-  usedNow.clear()
-  isListingSent = false
-  {
-    const now = await $.clock.now()
-    const all = ((await $.store.get('deck.weight').catch(() => undefined)) as Record<string, unknown> | undefined) ?? {}
-    const book = L.asBook(all[DIR], now)
-    // the first chat here starts the watch
-    if (!all[DIR]) void editBook($, b => ({ ...b, since: now })).catch(() => undefined)
-    prunedNow = new Set(L.pruneKeys(book, now, weightDays(), isAutoPrune(book)))
-    // a removed server's tools wait behind search from the first request on
-    deferServers = new Set([...prunedNow].filter(k => k.startsWith('mcp:')).map(k => k.slice(4)))
-    await update($, weightA, () => ({ book, pruned: [...prunedNow] }))
-  }
-  guards = L.parseGuards(await readFile($, `${DIR}/guards.md`))
-  projectNotes = L.projectSection(await readFile($, memoryFile()), await readFile($, `${DIR}/conventions.md`))
-  rulesSent.clear()
-  fails.clear()
-  unityMisses = 0
-  playClearAt = 0
-  editedTurn = false
-  csEditedTurn = false
-  verifySends = 0
-  verifyNote = ''
-  turnSent = undefined
-  statsDay = L.dayKey(await $.clock.now())
-  const stats = ((await $.store.get(`deck.effortStats.${statsDay}`).catch(() => undefined)) as Record<string, L.EffortStat> | undefined) ?? {}
-  await update($, effortStatsA, () => stats)
-  const key = await boardKeys($)
-  // a chat the deck itself moved to (fresh chat) keeps the to-do list it came with; any other new chat starts empty
-  const tasks = ((await $.store.get(key.tasks)) as Task[] | undefined) ?? boardCarry ?? []
-  boardCarry = null
-  try {
-    // boards of chats not opened for a while are dropped, so the store does not grow for ever
-    const now = await $.clock.now()
-    const seen = { ...(((await $.store.get('deck.sessions')) as Record<string, number> | undefined) ?? {}), [key.id]: now }
-    for (const [id, at] of Object.entries(seen)) {
-      if (now - at < BOARD_DAYS * 86_400_000) continue
-      delete seen[id]
-      await $.store.delete(`deck.tasks.${id}`)
-      // written by builds that had a planner
-      await $.store.delete(`deck.goal.${id}`)
-    }
-    await $.store.set('deck.sessions', seen)
-  } catch {
-    /* tidying is a convenience */
-  }
-  const savings = { ...L.ZERO_SAVINGS, ...((await $.store.get(await savingsKey($))) as Partial<Savings> | undefined) }
-  const usage = ((await $.store.get(await todayKey($))) as Record<string, number> | undefined) ?? {}
-  const order = ((await $.store.get('deck.order')) as string[] | null | undefined) ?? null
-  await update($, orderA, () => order)
-  const hist = ((await $.store.get('deck.history')) as Hist[] | undefined) ?? []
-  await update($, histA, () => hist)
-  // a task that was running when the session ended goes back to the queue
-  await update($, tasksA, () => tasks.map(t => (t.status === 'doing' ? { ...t, status: 'todo' as const } : t)))
-  await update($, savingsA, () => savings)
-  await update($, usageA, () => usage)
-}
-
-// ------------------------------------------------------------ data refresh
-async function refreshGit($: any) {
-  try {
-    const status = await $.process.run(['git', 'status', '--porcelain=v1', '-b'])
-    if (status.exitCode !== 0) return
-    const refs = await $.process.run([
-      'git',
-      'for-each-ref',
-      '--format=%(refname:short)|%(upstream:short)|%(upstream:track)',
-      'refs/heads',
-    ])
-    const lines = String(status.stdout)
-    const first = lines.split('\n').find(l => l.startsWith('##')) ?? ''
-    await update($, gitA, () => L.parseGit(first, lines, String(refs.stdout)))
-  } catch {
-    /* not a repo, or git is missing */
-  }
-}
-
-async function refreshRtk($: any, checkHook = false) {
-  try {
-    const gain = await $.process.run(['rtk', 'gain', '-d', '-f', 'json'])
-    if (gain.exitCode !== 0) throw new Error('rtk gain failed')
-    const d = new Date(await $.clock.now())
-    // RTK keys its days by local date
-    const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-    const prev = await read($, rtkA)
-    let state: L.ToolState = prev?.state ?? 'active'
-    if (checkHook || !prev) state = L.rtkHooked((await $.process.run(['rtk', 'verify'])).stdout) ? 'active' : 'inactive'
-    await update($, rtkA, () => ({ state, saved: L.rtkSaved(gain.stdout, day) }))
-  } catch {
-    await update($, rtkA, () => ({ state: 'missing' as const, saved: 0 }))
-  }
-}
-
-async function applyUsage($: any, u: any) {
-  const five = u.rateLimits?.find((r: any) => r.kind === 'five_hour')
-  const week = u.rateLimits?.find((r: any) => r.kind === 'seven_day')
-  const ctx = u.context ?? { window: 0 }
-  const bd = ctx.breakdown
-  const prev = await read($, limitsA)
-  let parts: CtxPart[] | undefined = prev.parts
-  let servers: CtxServer[] | undefined = prev.servers
-  let skillTokens: number | undefined = prev.skillTokens
-  let skills: string[] | undefined = prev.skills
-  let skillCosts = prev.skillCosts
-  if (bd) {
-    parts = (bd.categories ?? []).map((c: any) => ({ name: String(c.name), tokens: Number(c.tokens) || 0, kind: c.kind }))
-    const by = new Map<string, CtxServer>()
-    for (const t of bd.mcpTools ?? []) {
-      const row = by.get(t.serverName) ?? { server: String(t.serverName), tokens: 0, loaded: 0 }
-      row.tokens += t.tokens
-      if (t.isLoaded) row.loaded += t.tokens
-      by.set(t.serverName, row)
-    }
-    servers = [...by.values()].sort((a, b) => b.tokens - a.tokens)
-    skillTokens = bd.skills?.tokens
-    skills = L.skillNames(bd.skills?.skillFrontmatter)
-    // the engine's own skills are not the person's to switch off, so they are never weighed
-    skillCosts = (bd.skills?.skillFrontmatter ?? []).filter((x: any) => x.source !== 'built-in').map((x: any) => ({ name: String(x.name), tokens: Number(x.tokens) || 0 }))
-  }
-  await update($, limitsA, () => ({
-    parts,
-    servers,
-    skillTokens,
-    skills,
-    skillCosts,
-    fiveHour: five ? { pct: five.percentUsed, resetsAt: five.resetsAt } : undefined,
-    sevenDay: week ? { pct: week.percentUsed, resetsAt: week.resetsAt } : undefined,
-    ctxTokens: ctx.tokens,
-    ctxWindow: ctx.window ?? 0,
-    ctxPct: ctx.percent ?? (ctx.tokens && ctx.window ? (ctx.tokens / ctx.window) * 100 : 0),
-    usd: u.cost?.usd,
-  }))
-  if (bd) {
-    const { book } = await read($, weightA)
-    const cost = costsOf(await read($, limitsA), book.cost)
-    if (JSON.stringify(cost) !== JSON.stringify(book.cost)) void editBook($, b => ({ ...b, cost: costsOf({ skillCosts, servers, ctxWindow: 0, ctxPct: 0 }, b.cost) })).catch(() => undefined)
-  }
-}
-
-async function refreshUsage($: any) {
-  try {
-    await applyUsage($, await $.session.usage({ breakdown: 'summary' }))
-  } catch {
-    /* no reading yet */
-  }
-}
-
-async function addUsage($: any, model: string | undefined, usage: L.ModelUsageLike | undefined) {
-  if (!usage) return
-  const tokens = L.billed(usage)
-  if (!tokens) return
-  const bucket = L.modelBucket(usage.model ?? model)
-  const next = await update($, usageA, (m: Record<string, number>) => ({ ...m, [bucket]: (m[bucket] ?? 0) + tokens }))
-  try {
-    await $.store.set(await todayKey($), next)
-  } catch {
-    /* ignore */
-  }
-}
-
-async function addSaving(key: keyof Savings, n: number, $: any) {
-  // below zero is kept: a subagent smaller than its own setup is a loss, and the figure says so
-  if (!Number.isFinite(n) || n === 0) return
-  const day = L.dayKey(await $.clock.now())
-  const rolled = Boolean(savingsDay) && day !== savingsDay
-  await update($, savingsA, (s: Savings) => ({ ...(rolled ? L.ZERO_SAVINGS : s), [key]: (rolled ? 0 : s[key]) + n }))
-  try {
-    await $.store.set(await savingsKey($), await read($, savingsA))
-  } catch {
-    /* ignore */
-  }
-}
-
-// ------------------------------------------------------------ files
-async function writeProgress($: any) {
-  const now = await $.clock.now()
-  const date = L.dayKey(now)
-  await $.fs.write(
-    `${DIR}/progress-${date}.md`,
-    L.progressMarkdown(await read($, tasksA), date),
-  )
-}
-
-async function rulesText($: any): Promise<string> {
-  const path = `${DIR}/rules.md`
-  try {
-    if (await $.fs.exists(path)) return String(await $.fs.read(path))
-    await $.fs.write(path, L.DEFAULT_RULES)
-  } catch {
-    /* fall through to the default */
-  }
-  return L.DEFAULT_RULES
-}
-
-// ------------------------------------------------------------ the to-do list follows the work
-/** Makes the board follow the turn's answer: closes the cards it settles, adds the work it says is left. */
-async function judgeBoard($: any, answer: string, open: Task[]): Promise<void> {
-  try {
-    const r = await $.model.complete({ model: 'haiku', system: L.JUDGE_SYSTEM, prompt: L.judgePrompt(answer, open), maxTokens: 300, effort: 'low', timeoutMs: 30000 })
-    if (!r.isAnswered) return
-    await addUsage($, 'haiku', { ...r.usage, model: 'haiku' })
-    const marks = L.parseJudge(r.text, open)
-    if (!marks.done.length && !marks.skip.length && !marks.todo.length) return
-    const now = await $.clock.now()
-    // only the same cards, still in Todo: a new plan reuses ids, and a subagent may have picked one up meanwhile
-    const asked = (t: Task) => t.status === 'todo' && open.some(o => o.id === t.id && o.title === t.title)
-    await update($, tasksA, (l: Task[]) =>
-      L.applyMarks(
-        l.map(t => (!asked(t) ? t : marks.done.includes(t.title) ? L.setCard(t, 'done', now) : marks.skip.includes(t.title) ? L.setCard(t, 'skipped', now) : t)),
-        // new cards only on the board the judge read (a new plan may have replaced it meanwhile), and never in a
-        // run of the deck's own sends, which must not grow its own work list
-        { todo: run.sent || !l.some(t => open.some(o => o.id === t.id && o.title === t.title)) ? [] : marks.todo, done: [] },
-        now,
-      ),
-    )
-    await save($)
-    await writeProgress($)
-  } catch (err) {
-    $.ui.log(`[command-deck] board judge failed: ${String((err as Error)?.message ?? err)}`)
-  }
-}
-
-/**
- * After a main turn's answer: keeps the answer in the run's notes, then sends the next message itself when cards can be
- * worked on now and nothing waits on the person, or asks for one final report when a run that closed enough cards ends.
- */
-async function carryOn($: any, answer: string, doneTitles: string[]) {
-  const mine = run
-  if (mine.isOver) return
-  const wasWrapUp = mine.isWrapUp
-  mine.isWrapUp = false
-  const all = await read($, tasksA)
-  // a chat with no board is a talk, not a run
-  if (!all.length && !mine.sent) return
-  const now = await $.clock.now()
-  mine.steps += 1
-  if (!mine.notes) mine.notes = `${DIR}/run-${L.stamp(now)}.md`
-  mine.held += L.runNote(mine.steps, new Date(now).toISOString().slice(11, 16), doneTitles, answer)
-  // one answer needs no file: the notes reach disk from the deck's first own send on
-  const flush = async () => {
-    const prev = (await readFile($, mine.notes)) || `# Command Deck run ${new Date(now).toISOString().slice(0, 10)}\n\n`
-    await $.fs.write(mine.notes, prev + mine.held).catch(() => undefined)
-    mine.held = ''
-  }
-  if (mine.sent) await flush()
-  if (wasWrapUp) {
-    mine.isOver = true
+  const { command, isAllowed, isRefused } = await findCheck($)
+  if (!command || isRefused) return
+  if (!isAllowed) {
+    // never run on a file's say-so: the person allows this exact command once
+    const was = await read($, checkA)
+    if (was.state === 'ask' && was.command === command) return
+    await setCheck($, { state: 'ask', command })
+    $.ui.toast(`Run "${command}" after code changes? Answer in the Command Deck pane.`)
     return
   }
-  const open = all.filter(t => t.status === 'todo' && !L.isWaiting(t, L.dayKey(now)))
-  const closed = all.filter(t => t.status !== 'todo' && t.status !== 'doing').length
-  const isStalled = mine.sent > 0 && closed <= mine.closed
-  mine.closed = closed
-  if (!mine.sent) mine.closedBefore = closed
-  const limits = await read($, limitsA)
-  const savePct = opt('saveModePct', 80)
-  const max = opt('autoContinueMax', 8)
-  const isBusy = () => run !== mine || isTurnLive || isCompacting || liveAgents.size > 0 || backgroundJobs > 0
-  let why = L.continueBlock({
-    open: open.length,
-    sent: mine.sent,
-    max,
-    isStalled,
-    isSaving: savePct > 0 && Math.max(limits.fiveHour?.pct ?? 0, limits.sevenDay?.pct ?? 0) >= savePct,
-    isBusy: isBusy(),
-  })
-  if (!why) {
-    const r = await $.model.complete({ model: 'haiku', system: L.CONTINUE_SYSTEM, prompt: `Today: ${L.dayKey(now)}\n${L.judgePrompt(answer, open)}`, maxTokens: 600, effort: 'low', timeoutMs: 30000 })
-    if (r.isAnswered) await addUsage($, 'haiku', { ...r.usage, model: 'haiku' })
-    const verdict = r.isAnswered ? L.parseContinue(r.text) : L.parseContinue('')
-    // the person typed, or other work began, while the judge read: this turn's verdict is stale
-    if (isBusy()) return
-    if (verdict.later.length) {
-      const waits = new Map(verdict.later.map(({ id, ...wait }) => [id, wait]))
-      const asked = (t: Task) => t.status === 'todo' && open.some(o => o.id === t.id && o.title === t.title)
-      await update($, tasksA, (l: Task[]) => l.map(t => (asked(t) && waits.has(t.id) ? { ...t, later: undefined, until: undefined, ...waits.get(t.id) } : t)))
-      await save($)
-      await writeProgress($)
-    }
-    const ready = open.filter(t => verdict.now.includes(t.id))
-    if (verdict.go && ready.length) {
-      mine.sent += 1
-      await flush()
-      $.ui.toast(`Carrying on by itself (${mine.sent}/${max}): ${ready.length} card${ready.length === 1 ? '' : 's'} to do now.`)
-      await $.prompt.submit({ text: L.continuePrompt(ready.map(t => t.title), mine.notes, mine.sent, max) }).catch(() => undefined)
-      return
-    }
-    why = verdict.why || 'waits on you'
-  }
-  // other work is still going: its own turn end comes back here
-  if (isBusy()) return
-  // one answer is its own report; only a run of the deck's own sends gets one written from the notes
-  if (!mine.sent) return
-  if (closed - mine.closedBefore < L.REPORT_AFTER) {
-    mine.isOver = true
+  await setCheck($, { state: 'running', command })
+  let r: { exitCode: number; stdout?: string; stderr?: string }
+  try {
+    r = await $.process.run(shellFor(command), { ...(ROOT ? { cwd: ROOT } : {}), env: { CI: '1' }, timeoutMs: 600_000 })
+  } catch (err) {
+    await setCheck($, { state: 'unknown', command, note: `did not finish: ${String((err as Error)?.message ?? err).slice(0, 120)}` })
     return
   }
-  mine.isWrapUp = true
-  $.ui.toast(`Run stopped: ${why}. Writing the final report.`)
-  await $.prompt.submit({ text: L.wrapUpPrompt(mine.notes, why) }).catch(() => undefined)
+  const output = `${r.stdout ?? ''}\n${r.stderr ?? ''}`
+  if (r.exitCode === 0) {
+    await setCheck($, { state: 'pass', command })
+    passed()
+  } else if (L.isNotRun(r.exitCode)) {
+    await setCheck($, { state: 'unknown', command, note: `could not start: ${lastLine(output)}` })
+  } else await checkFailed($, { what: command, exitCode: r.exitCode, output, by })
 }
 
-// ------------------------------------------------------------ handoff
-/** The live work file a chat keeps during multi-step work (request, checklist, next action); '' when there is none. */
-async function readLiveWork($: any): Promise<string> {
+const lastLine = (output: string): string => output.trim().split('\n').filter(Boolean).pop()?.slice(0, 120) ?? ''
+
+function passed() {
+  lastFail = ''
+  pendingFail = ''
+}
+
+async function checkFailed($: any, f: { what: string; exitCode?: number; output: string; by: Asker }) {
+  await setCheck($, { state: 'fail', command: f.what, note: lastLine(f.output) })
+  if (f.by.mine !== chat) return
+  const text = L.failText(f.what, f.exitCode, f.output)
+  failNote = text
+  if (f.by.isByHand) return
+  const isSame = lastFail === L.failKey(f.output)
+  lastFail = L.failKey(f.output)
+  // a running turn is not cut into, and a failure the model could not move is the person's to see
+  if (isTurnLive || isSame || sends >= L.MAX_SENDS) {
+    pendingFail = text
+    $.ui.toast(`Check failed: ${f.what}. It rides with your next message.`)
+    return
+  }
+  sends += 1
+  $.ui.toast(`Check failed: ${f.what}. Sent back to Claude.`)
+  await $.prompt.submit({ text }).catch(() => {
+    pendingFail = text
+  })
+}
+
+/** The person asks for the fix: the failure goes to Claude whatever was sent before. */
+async function sendFail($: any) {
+  if (!failNote) return
+  pendingFail = ''
+  await $.prompt.submit({ text: failNote })
+}
+
+/** The work tree as it is now, against `base` or the current commit; null without git, on Windows, or when it takes too long. */
+async function print($: any, base = ''): Promise<L.Print | null> {
+  if (isWindows || !ROOT || !isOn('verifyGate')) return null
   try {
-    const path = `${DIR}/now.md`
-    return (await $.fs.exists(path)) ? L.clip(String(await $.fs.read(path)), 6000) : ''
+    const r = await $.process.run(['/bin/sh', '-c', L.PRINT_SCRIPT, 'sh', base], { cwd: ROOT, timeoutMs: 20_000 })
+    return r.exitCode === 0 ? L.parsePrint(String(r.stdout)) : null
   } catch {
-    return ''
+    return null
   }
 }
 
+async function afterTurn($: any) {
+  let isCs = editedCs
+  let isEdited = edited
+  // files changed through the shell are seen only by comparing the work tree
+  if (!isEdited && ranShell) {
+    const before = await turnStart
+    const now = before && (await print($, before.base))
+    if (before && now && now.state !== before.state) {
+      isEdited = now.names.some(n => L.isCheckable(n, ''))
+      isCs = now.names.some(n => L.extOf(n) === 'cs')
+    }
+  }
+  edited = editedCs = ranShell = false
+  if (isEdited) await runCheck($, { isUnityToo: isCs })
+}
+
+// ------------------------------------------------------------ fresh chat
+// shortcut: one handoff file per project, so two chats moved in the same few seconds would share it; name it by session if that ever happens
 async function handoff($: any): Promise<string> {
   await refreshGit($)
-  const now = await $.clock.now()
-  const path = `${DIR}/handoff-${L.stamp(now)}.md`
-  const limits = await read($, limitsA)
-  // the summary comes from a fork of this very conversation: the prefix is already cached, so it is cheap
   let summary = ''
-  let memory = ''
   try {
-    if (await $.fs.exists(memoryFile())) memory = String(await $.fs.read(memoryFile()))
+    // a fork of this conversation: its prefix is already cached, so the summary is cheap
+    const r = await $.model.fork({ prompt: L.HANDOFF_ASK })
+    if (r.isAnswered) summary = String(r.text)
   } catch {
-    /* no memory yet */
+    /* the note still carries the person's messages, the last answer and git */
   }
-  try {
-    const r = await $.model.fork({ prompt: L.handoffAsk(await read($, tasksA), L.memoryFacts(memory)) })
-    if (r.isAnswered) {
-      const split = L.splitFacts(r.text)
-      summary = split.note
-      if (split.facts.length) {
-        memory = L.mergeFacts(memory, split.facts)
-        await $.fs.write(memoryFile(), memory)
-      }
-    }
-  } catch {
-    /* the note still carries the goal, rules, board and repo state */
-  }
+  const older: string[] = []
+  for (const n of ['rules.md', 'memory.md', 'conventions.md']) if (await $.fs.exists(`${dir()}/${n}`)) older.push(`${dir()}/${n}`)
+  const path = `${dir()}/handoff.md`
   await $.fs.write(
     path,
-    L.handoffMarkdown({
-      summary,
-      memory,
-      tasks: await read($, tasksA),
-      rules: await rulesText($),
-      git: await read($, gitA),
-      date: L.dayKey(now),
-      contextPct: limits.ctxPct,
-      lastAnswer: L.clip(lastAnswer, 4000),
-      recentAsks,
-      liveWork: await readLiveWork($),
-    }),
+    L.handoffMarkdown({ date: L.dayKey(await $.clock.now()), summary, recentAsks, lastAnswer, git: await read($, gitA), later: await refreshLater($), older }),
   )
-  await writeProgress($)
-  return `Handoff written to ${path}.\nIn a new chat, send:\n  ${L.freshPrompt(path)}`
+  return path
 }
 
-
-// ------------------------------------------------------------ smart tool deferral
-// Once per chat, on its first prompt (the cache is cold then anyway, so no cached prefix is lost), the better
-// prompt step asks Haiku which connected MCP servers the work could use. The rest are moved behind ToolSearch with
-// tool.describe: still reachable on demand, so nothing the prompt needs is ever taken away. A server named in the
-// prompt, or already called, is never deferred.
-async function decideTools($: any, text: string) {
-  if (!toolsOn || opt('smartTools', 1) <= 0) return
-  const turns = await $.session.turns().catch(() => 1)
-  if (turns > 0) return
-  const u = await $.session.usage({ breakdown: 'summary' })
-  const by = new Map<string, { server: string; tokens: number; names: string[] }>()
-  for (const t of u?.context?.breakdown?.mcpTools ?? []) {
-    if (!t.isLoaded) continue
-    const row = by.get(t.serverName) ?? { server: String(t.serverName), tokens: 0, names: [] }
-    row.tokens += t.tokens
-    row.names.push(String(t.name).replace(/^mcp__.+?__/, ''))
-    by.set(t.serverName, row)
-  }
-  const servers = [...by.values()]
-  if (!servers.length) return
-  const r = await $.model.complete({ model: 'haiku', system: L.TOOLS_SYSTEM, prompt: L.toolsPrompt(text, servers), maxTokens: 300, effort: 'low', timeoutMs: 20000 })
-  if (!r.isAnswered) return
-  await addUsage($, 'haiku', { ...r.usage, model: 'haiku' })
-  const need = L.parseNeed(r.text)
-  if (!need) return
-  const needed = new Set(need.map(L.norm))
-  const lower = text.toLowerCase()
-  const off = servers.filter(
-    sv => !L.KEEP_SERVERS.includes(L.norm(sv.server)) && !needed.has(L.norm(sv.server)) && !usedServers.has(L.norm(sv.server)) && !lower.includes(sv.server.toLowerCase()) && !lower.includes(L.norm(sv.server).replace(/_/g, ' ')),
-  )
-  if (!off.length) return
-  deferServers = new Set([...deferServers, ...off.map(sv => L.norm(sv.server))])
-  const tokens = off.reduce((n, sv) => n + sv.tokens, 0)
-  await addSaving('tools', tokens, $)
-  $.ui.toast(`Smart tools: ${off.length} MCP server${off.length === 1 ? '' : 's'} moved behind search (about ${L.compact(tokens)} tokens). /command-deck tools off undoes it.`)
-}
-
-// ------------------------------------------------------------ keep warm
-// One tool-less fork over the transcript after N idle minutes resets the cache countdown for the price of a read.
-async function armWarm($: any, hours: number, why: string) {
-  const now = await $.clock.now()
-  const until = now + hours * 3_600_000
-  if (until <= warmUntil) return
-  warmUntil = until
-  $.ui.status('keep-warm on')
-  $.ui.toast(`Keep-warm on for ${hours}h (${why}).`)
-}
-
-function stopWarm($: any, why: string) {
-  if (!warmUntil) return
-  warmUntil = 0
-  $.ui.status(undefined)
-  $.ui.toast(`Keep-warm off: ${why}`)
-}
-
-async function warmTick($: any) {
-  if (!warmUntil || isPinging || isTurnLive || isCompacting) return
-  const now = await $.clock.now()
-  if (now >= warmUntil) return stopWarm($, 'window ended')
-  const every = opt('warmPingMin', 50) * 60_000
-  if (!lastTouch || now - lastTouch < every) return
-  if (now - lastTouch >= opt('cacheTtlMin', 60) * 60_000) return // already cold: the next turn re-warms it
-  isPinging = true
-  try {
-    const r = await $.model.fork({ prompt: L.WARM_PING })
-    lastTouch = await $.clock.now()
-    if (!r.isAnswered || L.warmVerdict(r.usage) === 'stop') stopWarm($, 'a ping did not read the cache')
-  } catch {
-    stopWarm($, 'a ping failed')
-  } finally {
-    isPinging = false
-  }
-}
-
-// A new chat that already knows where things stand: write the handoff, clear the conversation, and send the
-// first prompt of the fresh chat for the person.
-async function fresh($: any, carry?: string): Promise<string> {
+async function fresh($: any, next = '') {
   $.ui.toast('Writing the handoff…')
-  isFreshDue = false
-  const shed = (await read($, limitsA)).ctxTokens ?? 0
-  const note = await handoff($)
-  const path = /Handoff written to (\S+)\./.exec(note)?.[1] ?? `${DIR}/`
-  const first = L.freshPrompt(path, carry)
-  // the handoff holds the findings of this chat; list it in the history so it can be found later
-  await addHistory($, `Handoff saved: ${path}`, shed)
-  const ask: CleanAsk = { path, first, carry, shed }
-  return runClean($, ask)
-}
-
-async function addHistory($: any, title: string, tokens: number, tier: Task['tier'] = 'sonnet', status = 'handoff') {
+  let path: string
   try {
-    const now = await $.clock.now()
-    const entry = { at: now, title, tier, status, tokens }
-    const next = [...(await read($, histA)), entry].slice(-200)
-    await update($, histA, () => next)
-    await $.store.set('deck.history', next)
-    await appendHistoryFile($, [entry])
-  } catch {
-    /* history is a convenience */
-  }
-}
-
-async function runClean($: any, ask: CleanAsk): Promise<string> {
-  try {
-    boardCarry = await read($, tasksA)
-    await $.command.run({ command: 'clear', args: '' })
-    await addSaving('fresh', ask.shed, $)
-    deferServers = new Set()
-    usedServers.clear()
-    rulesSent.clear()
-    fails.clear()
-    verifyNote = ''
-    graftNudges = 0
-    isCavemanOff = false
-    turnEffort = undefined
-    lastStep = {}
-    await $.prompt.submit({ text: ask.first })
-    return `Fresh chat started from ${ask.path}.`
+    path = await handoff($)
   } catch (err) {
-    await $.prompt.fill({ text: ask.first, mode: 'replace' }).catch(() => undefined)
-    return `Handoff written to ${ask.path}, but the chat could not be cleared for you (${String((err as Error)?.message ?? err)}). Run /clear, then send what is in the prompt box.`
-  }
-}
-
-// A subagent whose description names an open to-do works that to-do: Doing while it runs, done when it returns. Any
-// other to-do is closed only by proof: the model's own task list, a `Done:` line in its reply, or the board judge.
-const agentTask = new Map<string, number>()
-// subagents running now: the deck sends nothing of its own while one works
-const liveAgents = new Set<string>()
-// what each running subagent's first request billed: its setup, taken off the routing saving when it ends
-const agentSetup = new Map<string, number>()
-// the model's own task ids (TaskCreate / TaskUpdate) and the card title each one stands for
-const modelTasks = new Map<string, string>()
-
-const tierOf = (model?: string): Task['tier'] | null => {
-  const m = String(model ?? '').toLowerCase()
-  return m.includes('haiku') ? 'haiku' : m.includes('sonnet') ? 'sonnet' : m.includes('opus') ? 'opus' : null
-}
-
-async function endTask($: any, id: number) {
-  const now = await $.clock.now()
-  await update($, tasksA, (l: Task[]) => l.map(t => (t.id === id && t.status === 'doing' ? { ...t, status: 'done' as const, endedAt: now } : t)))
-}
-// the last few turns, read with a new message to say how hard it must be thought about
-const recent: string[] = []
-function remember(role: string, text: string | undefined, max = 500) {
-  const t = String(text ?? '').replace(/\s+/g, ' ').trim()
-  if (!t) return
-  recent.push(`${role}: ${L.clip(t, max)}`)
-  while (recent.length > 5) recent.shift()
-}
-const HUMAN = new Set(['composer', 'bridge', 'sdk'])
-
-// Every typed message passes here: it is kept for the next one's reading, and one cheap word from Haiku says how hard
-// the main model must think about it. Short follow-ups keep the level of the work they continue.
-async function readAsk($: any, e: any) {
-  if (!HUMAN.has(String(e.origin?.kind))) return
-  const text = String(e.text ?? '').trim()
-  // a slash command is its own work: it runs at the session's level, not the level of the request before it
-  if (text.startsWith('/')) {
-    turnEffort = undefined
+    $.ui.toast(`Handoff not written, so the chat was not cleared: ${String((err as Error)?.message ?? err)}`)
     return
   }
-  namedLevel = L.namedEffort(text)
-  if (L.CAVEMAN_OFF.test(text)) isCavemanOff = true
-  remember('User', text)
-  // a short follow-up ("yes", "go on") continues the work, so it keeps that work's effort level
-  if (text.length < 30) return
-  turnEffort = undefined
-  // a plain question is answered in chat at the session's own level
-  if (L.isPlainQuestion(text) || opt('autoEffort', 1) <= 0) return
-  const r = await $.model.complete({ model: 'haiku', system: L.EFFORT_SYSTEM, prompt: L.effortPrompt(text, recent), maxTokens: 10, effort: 'low', timeoutMs: 8000 })
-  if (!r.isAnswered) return
-  await addUsage($, 'haiku', { ...r.usage, model: 'haiku' })
-  turnEffort = L.parseEffort(r.text)
-}
-
-// Learn more: a pane of its own with an explanation written for the tip. The text lives in session state only:
-// it never enters the conversation (a plain completion, no transcript) and is not stored unless Save is pressed.
-async function learnMore($: any, tip: string) {
-  await update($, learnA, () => ({ tip, text: '', isLoading: true, isSaved: false }))
-  await $.ui.open({ id: LEARN, title: 'Learn more' })
+  const first = L.freshPrompt(path, next)
   try {
-    const r = await $.model.complete({ model: 'sonnet', system: L.TUTOR_SYSTEM, prompt: `Tip: ${tip}`, maxTokens: 1400, timeoutMs: 90_000 })
-    if (r.isAnswered) await addUsage($, 'sonnet', { ...r.usage, model: 'sonnet' })
-    const text = r.isAnswered ? r.text : `Could not write the explanation (${r.reason}).`
-    await update($, learnA, (l: Learn | null) => (l && l.tip === tip ? { ...l, text, isLoading: false } : l))
-  } catch (err) {
-    await update($, learnA, (l: Learn | null) => (l && l.tip === tip ? { ...l, text: `Could not write the explanation: ${String((err as Error)?.message ?? err)}`, isLoading: false } : l))
+    await $.command.run({ command: 'clear', args: '' })
+    newChat()
+    await $.prompt.submit({ text: first })
+  } catch {
+    await $.prompt.fill({ text: first, mode: 'replace' }).catch(() => undefined)
+    $.ui.toast(`The chat could not be moved for you. Run /clear, then send what is in the prompt box. The handoff is in ${path}`)
   }
 }
 
-async function saveLearn($: any) {
-  const l = await read($, learnA)
-  if (!l || l.isLoading) return
-  const path = `${DIR}/learn/${L.dayKey(await $.clock.now())}-${L.slug(l.tip)}.md`
-  await $.fs.write(path, `# ${l.tip}\n\n${l.text}\n`)
-  await update($, learnA, (x: Learn | null) => (x ? { ...x, isSaved: true } : x))
-  $.ui.toast(`Saved to ${path}`)
-}
+const HELP = `/command-deck                       open the pane
+/command-deck check [command]       run the check now, or set it · check yes / check no answers the question
+/command-deck later <date> <title>  keep a reminder · later · later done <number>
+/command-deck guard <text> => <why> block a shell command in this project
+/command-deck fresh [next task]     handoff, then a clean chat
+/command-deck handoff               only write the handoff
+/command-deck short on|off          short replies
+/command-deck setup                 have Claude install RTK, Graft and Ponytail, asking you first`
 
 export const register: Register = (on, options) => {
-  cfg = (options ?? {}) as Record<string, unknown>;
+  cfg = (options ?? {}) as Record<string, unknown>
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'command-deck', description: 'Command Deck: live agents, to-dos, usage, git. Subcommands: fresh, handoff, compact, done N, clear', argumentHint: '[fresh|handoff|compact|done N|clear]' })
+    await $.command.register({ name: 'command-deck', description: 'Command Deck: check, later, guard, fresh, short, setup', argumentHint: '[check|later|guard|fresh|handoff|short|setup]' })
+    await $.tool.register(L.LATER_TOOL)
     await load($)
-    // autoStart (setting, default on): every new chat opens the deck pane
-    if (opt('autoStart', 1) > 0) void $.ui.open({ id: PANE, title: 'Command Deck' })
+    if (isOn('autoStart')) void $.ui.open({ id: PANE, title: 'Command Deck' })
     void refreshGit($)
-    void refreshUsage($)
-    void refreshRtk($, true)
-    $.clock.every(30_000, () => void refreshGit($))
-    // RTK's figure moves only when a command ran, so it is read after each turn; this slow tick covers idle changes
-    $.clock.every(120_000, () => void refreshRtk($))
-    $.clock.every(60_000, () => void warmTick($))
-    await update($, tipA, () => Math.floor(Math.random() * L.TIPS.length))
-    $.clock.every(L.TIP_ROTATE_MS, () => void update($, tipA, (n: number) => n + 1))
+    void Promise.resolve($.session.usage()).then((u: any) => applyUsage($, u)).catch(() => undefined)
+    const today = L.dayKey(await $.clock.now())
+    const due = (await read($, laterA)).filter((i: LaterItem) => L.isDue(i, today))
+    if (due.length) $.ui.toast(`Due: ${due[0]!.title}${due.length > 1 ? ` and ${due.length - 1} more` : ''}`)
     return next(e)
   })
 
-  // ------------------------------------------------------------ commands
   on('command.run', { command: 'command-deck' }, async ($, e) => {
-    const [sub = '', ...rest] = e.args.trim().split(/\s+/)
+    const [sub = '', ...words] = e.args.trim().split(/\s+/)
+    const rest = words.join(' ').trim()
+    const isTyped = isFromPerson(e)
     switch (sub.toLowerCase()) {
       case '':
       case 'open':
         await $.ui.open({ id: PANE, title: 'Command Deck' })
-        await refreshGit($)
-        await refreshUsage($)
+        void refreshGit($)
+        await refreshLater($)
         return { text: 'Command Deck opened.' }
-      case 'handoff':
-        return { text: await handoff($) }
+      case 'check':
+      case 'verify': {
+        if (!isOn('verifyGate')) return { text: 'The check is off in the plugin settings (verifyGate).' }
+        if (/^(yes|no)$/i.test(rest)) {
+          if (!isTyped) return { text: 'Only the person can answer this.' }
+          const { command } = await findCheck($)
+          if (!command) return { text: 'There is no check to answer for.' }
+          void answerCheck($, command, /^yes$/i.test(rest)).catch(() => undefined)
+          return { text: /^yes$/i.test(rest) ? `Allowed: ${command}. Running it now.` : `Will not run: ${command}` }
+        }
+        if (rest) {
+          await $.fs.write(`${dir()}/verify.txt`, `# Command Deck runs this after code changes (first line that is not a comment)\n${rest}\n`)
+          // allowed as it is set only when the person typed it; one that a script or another plugin set is asked for
+          if (isTyped) await $.store.set('deck.verifyOk', { ...(await readChoice($, 'deck.verifyOk')), [dir()]: rest })
+        }
+        const { command } = await findCheck($)
+        if (!command && !isUnity) return { text: 'No check found in this project. Set one: /command-deck check <command>' }
+        // a run asked for by hand asks again even after an earlier no
+        const no = await readChoice($, 'deck.verifyNo')
+        if (command && no[dir()] === command) await $.store.set('deck.verifyNo', { ...no, [dir()]: '' })
+        void runCheck($, { isUnityToo: isUnity, isByHand: true }).catch(() => undefined)
+        return { text: `Check: ${command || 'Unity compile'}. The result shows in the pane.` }
+      }
+      case 'later': {
+        if (!rest) return { text: await laterText($) }
+        const done = /^done\s+(\d+)$/i.exec(rest)
+        if (done) {
+          const item = (await refreshLater($))[Number(done[1]) - 1]
+          return { text: item ? (await laterAction($, { action: 'done', title: item.title })).text : `There is no item ${done[1]}.` }
+        }
+        const dated = /^(\d{4}-\d{2}-\d{2})\s+(.+)$/.exec(rest)
+        return { text: (await laterAction($, dated ? { action: 'add', date: dated[1], title: dated[2] } : { action: 'add', title: rest })).text }
+      }
+      case 'guard': {
+        const file = await readFile($, `${dir()}/guards.md`)
+        if (!rest) return { text: file.trim() || 'No guards. Add one: /command-deck guard git push --force => ask me first' }
+        const after = L.addGuard(file, rest)
+        if (after === null) return { text: 'Write it as: <part of the command, 4 letters or more> => <reason>' }
+        await $.fs.write(`${dir()}/guards.md`, after)
+        guards = L.parseGuards(after)
+        return { text: `Guard kept: ${rest}` }
+      }
       case 'fresh':
       case 'new':
-        void $.clock.after(50, () => void fresh($).then(t => $.ui.toast(t)))
-        return { text: 'Writing the handoff, then starting a fresh chat with it.' }
-      case 'warm': {
-        const arg = (rest[0] ?? '').toLowerCase()
-        if (arg === 'off') {
-          stopWarm($, 'turned off')
-          return { text: 'Keep-warm off.' }
-        }
-        if (arg === 'on' || arg === '') await armWarm($, Number.parseFloat(rest[1] ?? '') || opt('warmHours', 6), 'asked')
-        const left = warmUntil ? Math.max(0, Math.round((warmUntil - (await $.clock.now())) / 60_000)) : 0
-        return { text: warmUntil ? `Keep-warm on, ${left} min left. A ping goes out after ${opt('warmPingMin', 50)} idle minutes.` : 'Keep-warm off. /command-deck warm on [hours] turns it on.' }
+        void $.clock.after(50, () => void fresh($, rest))
+        return { text: 'Writing the handoff, then starting a clean chat with it.' }
+      case 'handoff':
+        return { text: `Handoff written to ${await handoff($)}` }
+      case 'short': {
+        if (!/^(on|off)$/i.test(rest)) return { text: `Short replies are ${isShort && !isShortMuted ? 'on' : 'off'}. /command-deck short on|off` }
+        const want = rest.toLowerCase() === 'on'
+        await $.store.set('deck.short', want)
+        if (!want) isShortMuted = true
+        else if (isShort) isShortMuted = false
+        return { text: want ? 'Short replies are on for new chats.' : 'Short replies are off.' }
       }
-      case 'tools': {
-        const arg = (rest[0] ?? '').toLowerCase()
-        if (arg === 'off') {
-          toolsOn = false
-          deferServers = new Set()
-          return { text: 'Smart tools off: every MCP tool is listed as the engine normally does (takes effect on the next request).' }
-        }
-        if (arg === 'on') toolsOn = true
-        const list = [...deferServers]
-        return { text: toolsOn ? (list.length ? `Smart tools on. Behind search for this chat: ${list.join(', ')}. Still reachable on demand.` : 'Smart tools on. Nothing deferred yet; it decides on the first prompt of a chat.') : 'Smart tools off. /command-deck tools on turns it back on.' }
-      }
-      case 'compact': {
-        const rules = await rulesText($)
-        const board = (await read($, tasksA)).map(t => `${t.status}: ${t.title}`).join('; ')
-        void $.session.compact({ instructions: `Keep: the goal, these rules, the open tasks and any decision already made. Rules:\n${rules}\nTasks: ${board}` }).catch(() => undefined)
-        return { text: 'Compacting with the rules and the board kept.' }
-      }
-      case 'done': {
-        const id = Number(rest[0])
-        await update($, tasksA, (l: Task[]) => l.map(t => (t.id === id ? { ...t, status: 'done' as const } : t)))
-        await save($)
-        await writeProgress($)
-        return { text: `Task ${id} marked done.` }
-      }
-      case 'verify': {
-        const command = rest.join(' ').trim()
-        if (command) {
-          await $.fs.write(`${DIR}/verify.txt`, `# Command Deck runs this after code changes (first line that is not a comment)\n${command}\n`)
-          // allowed as it is set only when the person typed it; a command another plugin or a script ran is asked for in the pane
-          if (e.origin?.kind === 'composer') {
-            const ok = ((await $.store.get('deck.verifyOk').catch(() => undefined)) as Record<string, string> | undefined) ?? {}
-            await $.store.set('deck.verifyOk', { ...ok, [DIR]: command })
-          }
-          void runVerify($, true).catch(() => undefined)
-          return { text: `Verify set: ${command}. It runs after each turn that changes files; a failure goes back to the model.` }
-        }
-        void runVerify($, true).catch(() => undefined)
-        return { text: 'Running the verify check now. Set one with /command-deck verify <command>.' }
-      }
-      case 'conventions':
-        void $.clock.after(50, () => void $.prompt.submit({ text: L.CONVENTIONS_ASK }).catch(() => undefined))
-        return { text: 'Asking for a scan of the project. New chats start with what it writes to .claude/deck/conventions.md.' }
-      case 'clear':
-        await archive($)
-        await update($, tasksA, () => [])
-        await save($)
-        await resetLive($)
-        return { text: 'Board cleared.' }
+      case 'setup':
+        void $.clock.after(50, () => void $.prompt.submit({ text: L.SETUP_ASK }).catch(() => undefined))
+        return { text: 'Asking Claude to check which tools are here. It asks you before it installs any.' }
       default:
-        return { text: 'Subcommands: verify [command], conventions, warm [on|off], tools [on|off], fresh (handoff + new chat), handoff, compact, done N, clear.' }
+        return { text: HELP }
     }
   })
 
-  // ------------------------------------------------------------ prompt shaping
+  // ------------------------------------------------------------ prompts
   on('prompt.compose', async ($, e, next) => {
     const out = await next(e)
-    const extra: { id: string; text: string; scope: 'session' }[] = [
-      { id: 'command-deck:house', text: L.houseSection({ graft: hasGraft }), scope: 'session' },
-      { id: 'command-deck:clean-code', text: G.CORE, scope: 'session' },
-      ...(opt('caveman', 1) > 0 ? [{ id: 'command-deck:caveman', text: L.CAVEMAN_SECTION, scope: 'session' as const }] : []),
-      // read once at session start, so the text is the same on every turn of the chat and stays in the prompt cache
-      ...(projectNotes ? [{ id: 'command-deck:project', text: projectNotes, scope: 'session' as const }] : []),
-    ]
-    return { ...out, sections: [...out.sections, ...extra] }
+    return isShort ? { ...out, sections: [...out.sections, { id: 'command-deck:short', text: L.SHORT_SECTION, scope: 'session' as const }] } : out
   })
 
   on('prompt.submit', async ($, e, next) => {
-    const now = await $.clock.now()
-    {
-      const ctxNow = (await read($, limitsA)).ctxTokens ?? 0
-      const ttl = opt('cacheTtlMin', 60) * 60_000
-      if (lastReal && warmUntil && now - lastReal >= ttl && now - lastTouch < ttl && ctxNow >= opt('coldMinTokens', 50_000)) {
-        // a cold rewrite bills the prefix at about 2x input, a read at 0.1x: the ping saved the 1.9x difference
-        await addSaving('keepwarm', Math.round(ctxNow * 1.9), $)
-      }
-    }
-    const mode = opt('coldGuard', 1) // 0 off, 1 warn (price shown, message sent), 2 refuse (first send dropped once)
-    if (mode > 0 && !coldWarned && !e.text.startsWith('/')) {
-      const ctx = await read($, limitsA)
-      const tokens = ctx.ctxTokens ?? 0
-      const c = L.coldCheck(now, lastTouch, opt('cacheTtlMin', 60), tokens, opt('coldMinTokens', 50_000))
-      if (c.isCold) {
-        coldWarned = true
-        const cost = L.rewriteDollars(tokens, opt('inputDollarsPerMTok', 3)).toFixed(2)
-        const msg = `Cache went cold (idle ${c.idleMin} min): this send rewrites about ${L.compact(tokens)} tokens, roughly $${cost}. Keep-warm is now on so it stays warm.`
-        if (opt('autoKeepWarm', 1) > 0) await armWarm($, 3, 'cold cache detected')
-        if (mode >= 2) return { drop: `${msg} Send again to continue, or /command-deck fresh to start a small new chat.` }
-        $.ui.toast(msg)
-      }
-    }
-    if (HUMAN.has(String(e.origin?.kind)) && e.text.trim() && !e.text.trim().startsWith('/')) {
-      recentAsks.push(L.clip(e.text.trim(), 1500))
-      if (recentAsks.length > 6) recentAsks.shift()
-    }
-    const isBusy = isTurnLive || isCompacting || liveAgents.size > 0
-    const media = Array.isArray(e.attachments) ? e.attachments.length : 0
-    if (L.freshGate({ isDue: isFreshDue, isHuman: HUMAN.has(String(e.origin?.kind)), text: e.text, isBusy, media })) {
-      const carry = e.text
-      isCompacting = true
-      $.clock.after(100, () => {
-        void fresh($, carry)
-          .then(t => $.ui.toast(t))
-          .catch(() => undefined)
-          .finally(() => {
-            isCompacting = false
-            lastTouch = 0
-            coldWarned = false
-          })
-      })
-      return { drop: 'Context is big: moving to a fresh chat with a handoff. Your message goes with it.' }
-    }
-    if (isFreshDue && media && !isBusy && HUMAN.has(String(e.origin?.kind))) $.ui.toast('Images attached, so this message stays in this chat. The fresh chat starts on your next message.')
-    const limit = opt('handoffTurns', 12)
-    if (limit > 0 && !isNudged && !e.text.startsWith('/') && e.text.length > 40) {
-      try {
-        const turns = await $.session.turns()
-        if (turns >= limit) {
-          const kind = await $.model.classify(e.text, ['continues the current work', 'starts a new feature or topic'], { model: 'haiku' })
-          if (kind === 'starts a new feature or topic') {
-            isNudged = true
-            // a message with images is not moved (see freshGate): it gets the hint instead
-            if (opt('autoFresh', 1) > 0 && !media) {
-              const carry = e.text
-              $.clock.after(100, () => void fresh($, carry).then(t => $.ui.toast(t)))
-              return { drop: 'New topic after a long chat: moving to a fresh chat with a handoff. Your message goes with it.' }
-            }
-            $.ui.toast('New topic after a long chat: /command-deck fresh moves to a new chat with a handoff.')
-          }
-        }
-      } catch {
-        /* classification is a nudge only */
-      }
-    }
-    // a named level belongs to the message that named it
-    namedLevel = undefined
-    // a slow or failed reading only leaves the request at the session's own level
-    await readAsk($, e).catch(() => undefined)
-    isTurnLive = true
-    graftUsedTurn = false
-    graftNudgedTurn = false
-    if (!isListingSent && prunedNow.size && HUMAN.has(String(e.origin?.kind)) && !e.text.startsWith('/')) {
-      // what the chat's first message names is wanted in this chat, whatever the record says
-      const named = L.namedKeys([...prunedNow], e.text)
-      if (named.length) {
-        for (const k of named) {
-          prunedNow.delete(k)
-          if (k.startsWith('mcp:')) deferServers.delete(k.slice(4))
-        }
-        await update($, weightA, (w: WeightView) => ({ ...w, pruned: [...prunedNow] })).catch(() => undefined)
-      }
-    }
-    if (!e.text.startsWith('/')) await decideTools($, e.text).catch(() => undefined)
-    const added: string[] = []
-    if (HUMAN.has(String(e.origin?.kind)) && !e.text.startsWith('/')) {
-      // a typed message is a new request: the failure it has not seen rides along, and the send count starts over
-      verifySends = 0
-      run = newRun()
-      if (verifyNote) added.push(verifyNote)
-      verifyNote = ''
-      // a correction may hold a rule worth keeping: the pane offers it, the person decides
-      // (the offer is for the newest message only, so an older one leaves with this message)
-      const hint = opt('learnRules', 1) > 0 && L.isCorrection(e.text) ? { text: L.clip(e.text.trim(), 400), before: lastAnswer.slice(-500), dir: DIR } : null
-      await update($, hintA, () => hint).catch(() => undefined)
-    }
-    // every typed message carries the caveman line: beside the newest message it holds where the system prompt fades
-    if (!isCavemanOff && opt('caveman', 1) > 0 && HUMAN.has(String(e.origin?.kind)) && !e.text.startsWith('/')) added.push(L.CAVEMAN_REMINDER)
-    if (added.length) return next({ ...e, context: [...(e.context ?? []), ...added] })
-    return next(e)
+    if (!isFromPerson(e) || e.text.startsWith('/')) return next(e)
+    recentAsks.push(L.clip(e.text, 1500))
+    if (recentAsks.length > 5) recentAsks.shift()
+    // a typed message is a new request: the failure Claude has not seen rides along, and the count starts over
+    sends = 0
+    lastFail = ''
+    const added = pendingFail ? [pendingFail] : []
+    pendingFail = ''
+    if (L.SHORT_OFF.test(e.text)) isShortMuted = true
+    if (isShort && !isShortMuted) added.push(L.SHORT_REMINDER)
+    return next(added.length ? { ...e, context: [...(e.context ?? []), ...added] } : e)
   })
 
-  // Effort routing: the main loop's requests go out at the level picked for this request. Subagents keep
-  // their own level (lowering it cost answers in the effortless benchmark). A model that re-bills the conversation on
-  // a level change is found on the first changed request and left alone from then on.
-  on('turn.step', async function* ($, e, next) {
-    let level: L.Effort | undefined
-    let family = ''
-    let isJudged = false
-    // a failure here must never hold a model request back: the request then goes out as the engine made it
+  // ------------------------------------------------------------ tools
+  // answered here and not at tool.run: it writes one line in the deck's own file, so it needs no permission question
+  on('tool.call', { tool: LATER }, async ($, e) => {
     try {
-      const mode = opt('autoEffort', 1)
-      if (!(e as { agentId?: string }).agentId && mode > 0) {
-        const limits = await read($, limitsA)
-        family = L.modelBucket(e.model)
-        const savePct = opt('saveModePct', 80)
-        const isSaving = savePct > 0 && Math.max(limits.fiveHour?.pct ?? 0, limits.sevenDay?.pct ?? 0) >= savePct
-        const session = typeof e.effort === 'string' ? e.effort : undefined
-        const routed = L.routedEffort({ want: turnEffort, named: namedLevel, session, mode, isSaving })
-        const prev = lastStep[family]
-        const sending = L.stepEffort({ routed, session, trust: effortTrust[family], ctxTokens: limits.ctxTokens ?? 0, prev })
-        level = sending === session ? undefined : L.asEffort(sending)
-        // judged only on a warm cache: a cold one writes the prefix again whatever the level
-        isJudged = prev !== undefined && prev.sent !== sending && lastTouch > 0 && (await $.clock.now()) - lastTouch < opt('cacheTtlMin', 60) * 60_000
-        lastStep = { ...lastStep, [family]: { sent: sending, session } }
-        turnSent = sending
-        if ((await read($, effortA)) !== (level ?? '')) await update($, effortA, () => level ?? '')
-      }
-    } catch {
-      level = undefined
-      isJudged = false
+      const r = await laterAction($, e as { action?: unknown; title?: unknown; date?: unknown; waitsFor?: unknown })
+      return (r.isError ? { deny: r.text } : { result: r.text }) as never
+    } catch (err) {
+      return { deny: `The later list could not be saved: ${String((err as Error)?.message ?? err)}` } as never
     }
-    const agent = (e as { agentId?: string }).agentId
-    // the live view: the main loop's request is timed to its first piece of answer, a subagent's step lands on its card
-    await safe($, agent ? agentStepStarted($, agent) : mainStepStarted($, e.model, String(level ?? e.effort ?? '')))
-    const sentAt = await $.clock.now()
-    let firstAt: number | null = null
-    const stream = next(level ? { ...e, effort: level } : e)
-    for await (const piece of stream) {
-      if (!agent && firstAt === null && piece.kind !== 'engine' && piece.kind !== 'stop') firstAt = await $.clock.now()
-      yield piece
-    }
-    const r = await stream.result
-    await safe($, agent ? agentStepEnded($, agent, e.model, r) : mainStepEnded($, sentAt, firstAt, Boolean(r?.usage)))
-    if (agent && r?.usage && !agentSetup.has(agent)) agentSetup.set(agent, L.setupBilled(r.usage))
-    const trust = L.nextTrust(effortTrust[family], isJudged ? L.effortVerdict(r?.usage) : undefined)
-    if (trust !== effortTrust[family]) {
-      effortTrust = { ...effortTrust, [family]: trust }
-      await $.store.set('deck.effortTrust', effortTrust).catch(() => undefined)
-      if (trust === 'bad') $.ui.toast(`Effort routing is off for ${family}: two level changes each made it write the conversation to the cache again.`)
-    }
-    return r
   })
 
-  on('agent.spawn', async ($, e, next) => {
-    const wantsHaiku = !e.model && String(e.subagentType) === 'Explore'
-    // a fork or a teammate carries its own context and a workflow agent its script's prompt: those are left as written
-    // and a resumed agent's prompt is the message it is woken with, empty meaning none
-    const spawn = e as typeof e & { isTeammate?: true; workflow?: unknown; resume?: unknown }
-    const isPlain = !spawn.fork && !spawn.isTeammate && !spawn.workflow && !spawn.resume
-    const isReader = ['Explore', 'Plan'].includes(String(e.subagentType))
-    const brief = `${String(e.description ?? '')} ${String(e.prompt ?? '')}`
-    // a subagent that will touch C# gets the Unity rules in its own prompt: before it writes, and at no cost in output
-    // (an agent that only reads writes no code, so it gets none)
-    const unity = isPlain && !isReader && isUnity && /\.cs\b|\bC#|\bcsharp\b|MonoBehaviour/i.test(brief) ? `\n\n${G.unityRules(brief, unityVersion)}` : ''
-    const suffix = isPlain && opt('briefReports', 1) > 0 ? L.BRIEF_SUFFIX : ''
-    const input = { ...e, ...(wantsHaiku ? { model: 'haiku' } : {}), ...(unity || suffix ? { prompt: `${e.prompt}${unity}${suffix}` } : {}) }
-    const res = (await next(input)) as { model?: string; agentId?: string; deny?: unknown }
-    if (unity && res?.agentId) rulesSent.add(`${res.agentId}|unity`)
-    await safe($, spawned($, e, res as { deny?: unknown; agentId?: string; model?: string }))
-    if (!res?.deny && res?.agentId) {
-      liveAgents.add(res.agentId)
+  on('tool.call', async ($, e, next) => {
+    const tool = String(e.tool)
+    const args = e as unknown as { command?: unknown; file_path?: unknown; notebook_path?: unknown }
+    if (tool === 'Bash') {
+      const guard = L.guardFor(guards, args.command)
+      if (guard) return { deny: L.guardDeny(guard) } as never
+      ranShell = true
+      return next(e)
+    }
+    if (!L.isFileEdit(tool)) return next(e)
+    const path = String(args.file_path ?? args.notebook_path ?? '')
+    const isCs = L.extOf(path) === 'cs' && L.isCheckable(path, ROOT)
+    // a script is never edited while the editor plays. "Not playing" is trusted for a few seconds; "playing" never
+    if (isCs && isUnity && isOn('unityPlayGuard')) {
       const now = await $.clock.now()
-      let id: number | null = null
-      await update($, tasksA, (l: Task[]) => {
-        const named = L.agentCard(l, [String(e.description ?? ''), String(e.prompt ?? '')], now)
-        id = named.id
-        return named.tasks
-      })
-      if (id !== null) {
-        agentTask.set(res.agentId, id)
-        await save($)
-        await writeProgress($)
+      if (now - playClearAt > 15_000) {
+        // an editor that does not answer in time is not held to be playing: the edit goes through
+        const state = await askUnity($, { tool: L.UNITY_STATE_TOOL }, 4000)
+        if (state !== null && L.unityIsPlaying(state)) return { deny: L.UNITY_PLAY_DENY } as never
+        if (state !== null) playClearAt = now
       }
     }
-    return res as never
-  })
-
-  // a skill run from a slash command never passes the Skill tool: this is where both kinds are seen
-  on('skill.prompt', async ($, e, next) => {
-    markUse($, L.useKey('skill', e.skill))
-    return next(e)
-  })
-
-  // the skills this chat starts without leave the listing the model reads; each still runs when typed by name
-  on('prompt.attachment', { type: 'skill_listing' }, async ($, e, next) => {
-    isListingSent = true
-    return next(prunedNow.size ? { ...e, text: L.pruneListing(e.text, prunedNow) } : e)
-  })
-
-  // Compaction: the summary is told what to keep when nobody said, and what the deck gave the main chat once (the
-  // rules for a file type) is given again on the next edit, because a summary does not carry rules word for word.
-  on('session.compact', async ($, e, next) => {
-    if (e.agentId) return next(e)
-    const board = (await read($, tasksA)).filter(t => t.status === 'todo' || t.status === 'doing').map(t => t.title).join('; ')
-    const keep = `Keep word for word: the goal, every rule and correction the person gave, decisions already made, and the open tasks${board ? ` (${board})` : ''}.`
-    const out = await next(e.instructions ? e : { ...e, instructions: keep })
-    if (!out.skip && e.trigger !== 'precompute') {
-      for (const key of [...rulesSent]) if (key.startsWith('main|')) rulesSent.delete(key)
-      await safe($, compacted($, e.trigger))
+    const out = await next(e)
+    const got = out as { deny?: unknown; isError?: boolean }
+    if (!got.deny && !got.isError && L.isCheckable(path, ROOT)) {
+      edited = true
+      if (isCs) editedCs = true
     }
     return out
   })
 
-  // ------------------------------------------------------------ measuring
+  // ------------------------------------------------------------ turns
+  on('turn.start', async ($, e, next) => {
+    if (!(e as { agentId?: string }).agentId) {
+      isTurnLive = true
+      turnStart = print($)
+    }
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const out = await next(e)
+    if (e.agentId) return out
+    isTurnLive = false
+    lastAnswer = String((e as { answer?: string }).answer ?? '')
+    void refreshGit($)
+    // a turn that was stopped keeps its marks, so the check still runs when the work does end
+    if (((e as { reason?: string }).reason ?? 'answer') === 'answer') void afterTurn($).catch(() => undefined)
+    return out
+  })
+
   on('session.measure', async ($, e, next) => {
     await applyUsage($, e)
     return next(e)
   })
 
-  on('tool.describe', async ($, e, next) => {
-    const out = await next(e)
-    if (!toolsOn || !deferServers.size) return out
-    const srv = L.serverOfTool(String(e.tool))
-    return srv && deferServers.has(L.norm(srv)) ? { ...out, isDeferred: true } : out
-  })
-
-  on('tool.call', async ($, e, next) => {
-    const tool = String(e.tool)
-    // a tool's arguments sit on the event beside `tool` (e.command for Bash), not under an `input` key
-    const args = e as unknown as { todos?: unknown; subject?: unknown; taskId?: unknown; status?: unknown; command?: unknown; file_path?: unknown; notebook_path?: unknown; skill?: unknown }
-    const agent = String((e as { agentId?: string }).agentId ?? 'main')
-    const path = String(args.file_path ?? args.notebook_path ?? '')
-    const ext = L.isFileEdit(tool) ? L.extOf(path) : ''
-    // the live view sees every outcome, the deck's own refusals included
-    const seen = <R,>(out: R): Promise<R> => safe($, callEnded($, e, out as { deny?: unknown; isError?: boolean })).then(() => out)
-    // the project's own guards: a command a rule names is refused with the rule's reason
-    if (tool === 'Bash') {
-      const guard = L.guardFor(guards, args.command)
-      if (guard) return seen({ deny: L.guardDeny(guard) } as never)
-    }
-    // Unity: a script is never edited while the editor plays. "Not playing" is trusted for a few seconds; "playing" never
-    if (ext === 'cs' && isUnity && opt('unityPlayGuard', 1) > 0) {
-      const now = await $.clock.now()
-      if (now - playClearAt > 15_000) {
-        // an editor that does not answer in time is not held to be playing: the edit goes through
-        const state = await askUnity($, { tool: L.UNITY_STATE_TOOL }, 4000)
-        if (state !== null && L.unityIsPlaying(state)) return seen({ deny: L.UNITY_PLAY_DENY } as never)
-        if (state !== null) playClearAt = now
-      }
-    }
-    // The board follows the model's own task list: TodoWrite sends the whole list with statuses, TaskCreate one new task,
-    // TaskUpdate a status change. New titles become cards, and a card moves forward when its task starts or is completed.
-    let created: string | undefined
-    // a subagent's own list goes on its live card (watch.ts), not on this chat's to-do list
-    if (agent === 'main' && (tool === 'TodoWrite' || tool === 'TaskCreate' || tool === 'TaskUpdate')) {
-      try {
-        const now = await $.clock.now()
-        const listed = tool === 'TodoWrite' ? args.todos : tool === 'TaskCreate' ? [{ content: args.subject }] : []
-        const add = L.newTodoTitles(listed, (await read($, tasksA)).map(t => t.title))
-        if (tool === 'TaskCreate') created = add[0] ?? String(args.subject ?? '')
-        if (add.length) {
-          await update($, tasksA, (l: Task[]) => [
-            ...l,
-            ...add.map((title, i) => ({ id: Math.max(0, ...l.map(x => x.id)) + i + 1, title, tier: 'sonnet' as const, why: 'Found while working', parallel: false, status: 'todo' as const, tokens: 0 })),
-          ])
-        }
-        if (tool === 'TodoWrite') {
-          await update($, tasksA, (l: Task[]) => L.syncTodos(l, listed, now))
-        } else if (tool === 'TaskUpdate') {
-          const title = modelTasks.get(String(args.taskId))
-          const to = L.statusOfTask(args.status)
-          if (title && to) await update($, tasksA, (l: Task[]) => l.map(t => (L.sameTitle(t.title, title) ? L.setCard(t, to, now) : t)))
-        }
-        await save($)
-        await writeProgress($)
-      } catch {
-        /* the board follows the plan even if a todo list cannot be read */
-      }
-    }
-    const srv = L.serverOfTool(tool)
-    if (srv) {
-      usedServers.add(L.norm(srv))
-      deferServers.delete(L.norm(srv))
-      markUse($, L.useKey('mcp', srv))
-    }
-    if (tool === 'Skill') markUse($, L.useKey('skill', args.skill))
-    // tool.check runs inside the call and carries no loop id: the call's own says whose check it is
-    callBegan(e.tool_use_id, (e as { agentId?: string }).agentId)
-    const res = await next(e).finally(() => callOver(e.tool_use_id))
-    if (created) {
-      // Claude Code numbers its tasks 1, 2, 3 in creation order, and says so in the result
-      const made = res as { task?: { id?: unknown }; result?: { task?: { id?: unknown } } }
-      modelTasks.set(String(made.task?.id ?? made.result?.task?.id ?? modelTasks.size + 1), created)
-    }
-    // what the model reads right after this result: each note is given once, where it is needed
-    const notes: string[] = []
-    const got = res as { deny?: unknown; isError?: boolean; text?: string; context?: readonly string[] }
-    try {
-      if (L.serverOfTool(tool) === 'graphify' || (tool === 'Bash' && L.isGraphifyQuery(args.command))) {
-        await addSaving('graphify', opt('graphifyTokensPerCall', 1200), $)
-      }
-      const command = args.command
-      // graft answers the same way through its MCP tools and its CLI, so both are counted
-      if (tool.startsWith('mcp__graft__') || (tool === 'Bash' && L.isGraftCli(command))) {
-        graftUsedTurn = true
-        await addSaving('graft', L.parseGraftSaved(got.text), $)
-      } else if (hasGraft && !graftUsedTurn && !graftNudgedTurn && graftNudges < L.GRAFT_NUDGE_MAX && L.isTextSearch(tool, command) && !got.deny) {
-        // a plain text search while graft sat unused: say so once, after the result, where the model reads it next
-        graftNudgedTurn = true
-        graftNudges += 1
-        notes.push(L.GRAFT_NUDGE)
-      } else if (L.isOptimizerName(tool)) {
-        await addSaving('optimizer', opt('optimizerTokensPerCall', 1200), $)
-      }
-      if (ext && !got.deny && !got.isError) {
-        // a file changed: the verify gate runs when the turn ends
-        editedTurn = true
-        if (ext === 'cs') csEditedTurn = true
-        // rules for this file type, once per agent: the project's own file, and the Unity rules for a script
-        if (!rulesSent.has(`${agent}|${ext}`)) {
-          rulesSent.add(`${agent}|${ext}`)
-          const own = L.clip((await readFile($, `${DIR}/rules-${ext}.md`)).trim(), 3000)
-          const unity = ext === 'cs' && isUnity && !rulesSent.has(`${agent}|unity`) ? G.unityRules(path, unityVersion) : ''
-          if (unity) rulesSent.add(`${agent}|unity`)
-          const rules = [unity, own].filter(Boolean).join('\n')
-          if (rules) notes.push(`Rules for .${ext} files in this project (given once; check the edit you just made against them and fix what breaks one):\n${rules}`)
-        }
-      }
-      // the same call failing the same way, three times running: say so once
-      if (got.isError) {
-        const key = L.failureKey(tool, got.text)
-        const last = fails.get(agent)
-        const n = last?.key === key ? last.n + 1 : 1
-        fails.set(agent, { key, n })
-        if (n === L.STUCK_AFTER) notes.push(L.STUCK_NUDGE)
-      } else if (!got.deny) {
-        fails.delete(agent)
-      }
-    } catch {
-      /* counting and notes never break a tool call */
-    }
-    // a refusal carries no notes: its own text is what the model reads
-    return seen(notes.length && !got.deny ? ({ ...res, context: [...(got.context ?? []), ...notes] } as typeof res) : res)
-  })
-
-  on('turn.complete', async ($, e, next) => {
-    const out = await next(e)
-    const usage = e.usage
-    // before the live view closes the card: an agent that matched no to-do is still kept in the history
-    const ended = e.agentId ? (await getCards($).catch(() => [])).find(c => c.id === e.agentId) : undefined
-    await safe($, completed($, e))
-    if (!e.agentId) {
-      isTurnLive = false
-      // the turn changed files and ended with an answer: the project's check runs in the background
-      // an aborted or failed turn keeps the mark, so the check still runs when the work does end
-      if (editedTurn && ((e as { reason?: string }).reason ?? 'answer') === 'answer') {
-        editedTurn = false
-        void runVerify($).catch(() => undefined)
-      }
-      if (turnSent && usage) {
-        const level = turnSent
-        const day = L.dayKey(await $.clock.now())
-        const stats = await update($, effortStatsA, (m: Record<string, L.EffortStat>) => L.addEffortStat(day === statsDay ? m : {}, level, usage.output_tokens ?? 0))
-        statsDay = day
-        await $.store.set(`deck.effortStats.${day}`, stats).catch(() => undefined)
-      }
-      // a turn that made no request of its own is not counted under the last one's level
-      turnSent = undefined
-      lastAnswer = String((e as { answer?: string }).answer ?? '')
-      // board lines (Done:/Skip:) would fill the kept tail, where an answer's offer or fix list sits
-      remember('Assistant', lastAnswer.replace(/^(Todo|Done|Skip|Later): .*$/gm, ''), 1200)
-      lastTouch = await $.clock.now()
-      lastReal = lastTouch
-      coldWarned = false
-      void refreshRtk($)
-    }
-    await addUsage($, usage?.model, usage)
-    if (e.agentId && usage && L.modelBucket(usage.model) === 'Haiku') {
-      // work routed to Haiku instead of Sonnet: the price gap (an assumption, set in options) on the real tokens, less the setup
-      await addSaving('routing', L.routingSaved(L.billed(usage), agentSetup.get(e.agentId) ?? 0, opt('routingSaveRatio', 0.67)), $)
-    }
-    if (e.agentId) {
-      agentSetup.delete(e.agentId)
-      liveAgents.delete(e.agentId)
-      const card = agentTask.get(e.agentId)
-      if (card !== undefined) {
-        agentTask.delete(e.agentId)
-        await endTask($, card)
-        await writeProgress($)
-      } else if (ended) {
-        await addHistory($, F.cardTitle(ended), usage ? L.billed(usage) : 0, tierOf(usage?.model ?? ended.model) ?? 'sonnet', e.reason === 'answer' ? 'done' : 'failed')
-      }
-    } else {
-      // a turn ending proves nothing finished: only `Done:` lines, the model's own task list and the judge close to-dos
-      const now = await $.clock.now()
-      const marks = L.boardMarks((e as { answer?: string }).answer)
-      await update($, tasksA, (l: Task[]) => L.applyMarks(l, marks, now))
-      const left = await read($, tasksA)
-      await writeProgress($)
-      const open = left.filter(t => t.status === 'todo')
-      // in the background: the answer is already on screen, and a slow or failed call only leaves the cards as they were
-      const answer = String((e as { answer?: string }).answer ?? '')
-      // an empty answer (a tool-only turn) settles nothing, so the judge is not called
-      const isAnswer = Boolean(answer.trim()) && (e as { reason?: string }).reason === 'answer'
-      const judged = open.length && isAnswer && opt('judgeBoard', 1) > 0 ? judgeBoard($, answer, open) : Promise.resolve()
-      // after the judge, so the cards it closes are not sent out as work still to do
-      if (isAnswer && opt('autoContinue', 1) > 0) void judged.then(() => carryOn($, answer, marks.done)).catch(err => $.ui.log(`[command-deck] carry on failed: ${String((err as Error)?.message ?? err)}`))
-    }
-    if (!e.agentId && usage && L.toolAvailable('ponytail', undefined, undefined, 0, (await read($, limitsA)).skills)) {
-      await addSaving('ponytail', L.cavemanSaved(usage.output_tokens ?? 0, opt('ponytailRatio', 0.45)), $)
-    }
-    if (!e.agentId && usage && opt('caveman', 1) > 0 && !isCavemanOff) {
-      await addSaving('caveman', L.cavemanSaved(usage.output_tokens ?? 0, opt('cavemanRatio', 0.35)), $)
-    }
-    await save($)
-    await refreshUsage($)
-    void refreshGit($)
-
-    const ctx = await read($, limitsA)
-    // keep the cache warm once the context is big enough for a cold rewrite to hurt
-    if (!e.agentId && opt('autoKeepWarm', 1) > 0 && !warmUntil && (ctx.ctxTokens ?? 0) >= opt('coldMinTokens', 50_000)) {
-      await armWarm($, opt('warmHours', 6), 'big context')
-    }
-    // at the set share of the window, the next typed message moves to a small fresh chat and goes there; clearing
-    // right here would wipe an answer the person has not read yet, or cut work that is still going
-    const freshPct = opt('autoFreshPct', 50)
-    if (freshPct > 0 && !isFreshDue && !e.agentId && ctx.ctxPct >= freshPct) {
-      isFreshDue = true
-      $.ui.toast(`Context at ${Math.round(ctx.ctxPct)}%: your next message starts a fresh chat with a handoff and goes there.`)
-    }
-    // plain compaction stays available for people who want it instead (autoCompactPct, off by default)
-    const limit = opt('autoCompactPct', 0)
-    if (limit > 0 && freshPct <= 0 && !isCompacting && !e.agentId && ctx.ctxPct >= limit) {
-      isCompacting = true
-      $.clock.after(1500, () => {
-        void $.session
-          .compact({ instructions: 'Keep the goal, open tasks and decisions.' })
-          .catch(() => undefined)
-          .finally(() => {
-            isCompacting = false
-          })
-      })
-    }
-    return out
-  })
-
-  // ------------------------------------------------------------ the live view's own events (watch only)
-  on('turn.start', async ($, e, next) => {
-    await safe($, turnStarted($, e))
-    return next(e)
-  })
-
-  on('tool.check', async ($, e, next) => {
-    const verdict = await next(e)
-    await safe($, checked($, e, verdict.decision))
-    return verdict
-  })
-
-  // only response rows carry a server tool's use and result
-  on('session.append', { door: 'response' }, async ($, e, next) => {
-    await safe($, appended($, e as never))
-    return next(e)
-  })
-
-  on('agent.offer', async ($, e, next) => {
-    const out = await next(e)
-    await safe($, offered($, e.agent))
-    return out
-  })
-
-  on('classic.UserPromptSubmit', async ($, e, next) => {
-    await safe($, noteMode($, e.permission_mode))
-    return next(e)
-  })
-
-  // the engine's own list of work still running behind the chat, read each time the main loop stops
-  on('classic.Stop', ($, e, next) => {
-    backgroundJobs = e.background_tasks?.length ?? 0
-    return next(e)
-  })
-
-  // a /clear ends the conversation and starts no new session: the live view starts over with it
   on('session.end', async ($, e, next) => {
-    if (e.reason === 'clear') {
-      liveAgents.clear()
-      await safe($, resetLive($))
-    }
+    if (e.reason === 'clear') newChat()
     return next(e)
   })
-
-  // after a surface module (the moving connector, a ticking clock) faults on a surface, it is drawn there as plain text
-  const faulted = new Set<string>()
-  on('ui.fault', async ($, e, next) => {
-    const key = F.faultKey(e.surface, e.module)
-    if (e.requestId === PANE && !faulted.has(key)) {
-      faulted.add(key)
-      $.ui.log(`[command-deck] ${e.module} faulted on ${e.surface} (${e.phase}: ${e.reason}); drawing it without animation`)
-      $.ui.invalidate('ui.render')
-    }
-    return next(e)
-  })
-  // asked once per load: an engine before 2.1.299 refuses Text's `mono`
-  let monoRead: Promise<boolean> | null = null
 
   // ------------------------------------------------------------ the pane
-  // Layout rule: nothing is counted in characters. Columns are Boxes with a width, bars are Boxes with a background
-  // (the engine draws its own Progress that way), and text wraps or truncates in the room the layout gives it. So the
-  // pane holds at any width and in a proportional font, where a row of block characters did not.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
-    const [tasks, usage, savings, git, limits, tip, mins, savedOrder, hist, rtk, isArranging, effort, verify, effortStats, hint, weight] = await Promise.all([
-      read($, tasksA),
-      read($, usageA),
-      read($, savingsA),
-      read($, gitA),
-      read($, limitsA),
-      read($, tipA),
-      read($, minA),
-      read($, orderA),
-      read($, histA).catch(() => [] as Hist[]),
-      read($, rtkA),
-      read($, arrangeA),
-      read($, effortA),
-      read($, verifyA),
-      read($, effortStatsA),
-      read($, hintA),
-      read($, weightA),
-    ])
-    const now = await $.clock.now()
-    const props = e.props as { bodyColumns?: number; placement?: string }
-    // a hint only: what to leave out when the pane is narrow, and how many cells a bar gets; no width is computed from it
-    const cols = Number(props?.bodyColumns) || 60
-    const isNarrow = cols < 44
+    const [git, limits, check, later, now] = await Promise.all([read($, gitA), read($, limitsA), read($, checkA), read($, laterA), $.clock.now()])
     const isTerminal = e.surface === 'terminal'
-    // the live sections sit inside a frame and its padding: 4 cells narrower than the pane
-    const live = await drawLive($, e, { room: cols - 4, isStill: opt('reducedMotion', 0) > 0, faulted, mono: await (monoRead ??= readMono($)) })
-    // one label column for every row, so values line up down the whole pane
-    const LBL = 10
+    const today = L.dayKey(now)
 
-    // a row of cells: each a Box the layout sizes, holding one block glyph (so a bar cannot wrap into a second line)
-    const cellRow = (key: string, cells: { color?: string; isDim?: boolean }[], grow = 1) => (
-      <Box key={key} width={0} flexGrow={grow} overflow="hidden">
-        {cells.map((c, i) => (
-          <Box key={`${key}-${i}`} width={0} flexGrow={1} overflow="hidden">
-            <Text color={c.color ?? 'gray'} dimColor={c.isDim ?? !c.color}>
-              {L.BAR_GLYPH}
-            </Text>
-          </Box>
-        ))}
+    const section = (title: string, body: any) => (
+      <Box flexDirection="column">
+        <Text bold>{title}</Text>
+        {body}
       </Box>
     )
-    // a meter row's fixed parts: frame and padding 4, label and its gap 11, percent and its gap 5
-    const meterCells = L.cellCount(cols - 20, isTerminal)
-    const track = (key: string, fills: { pct: number; color: string }[]) => cellRow(key, L.barCells(fills, meterCells).map(color => ({ color })))
-    const label = (text: string, color?: string) => (
-      <Box width={LBL} flexShrink={0}>
-        <Text color={color} bold={Boolean(color)} dimColor={!color} wrap="truncate-end">
-          {text}
-        </Text>
-      </Box>
-    )
-    // one line per meter: label, bar, percent, tail. The bar and label wear the meter's own colour; for a limit, the
-    // percent turns yellow then red as it nears the top
-    const meter = (name: string, pct: number | undefined, tail: string, isLimit = false) => {
-      const color = L.METER_COLORS[name] ?? L.METER_COLORS.Other!
+    const meter = (name: string, pct: number, tail: string) => {
+      const width = Math.min(100, Math.max(0, Math.round(pct)))
       return (
-        <Box key={`meter-${name}`} gap={1}>
-          {label(name, color)}
-          {pct === undefined ? (
-            <Text dimColor>n/a</Text>
-          ) : (
-            [
-              track(`track-${name}`, [{ pct, color }]),
-              <Box key={`pct-${name}`} width={4} flexShrink={0} justifyContent="flex-end">
-                <Text bold color={isLimit && pct >= 60 ? L.barColor(pct) : undefined}>{`${pct.toFixed(0)}%`}</Text>
-              </Box>,
-              tail && !isNarrow ? (
-                <Box key={`tail-${name}`} flexShrink={0}>
-                  <Text dimColor>{tail}</Text>
-                </Box>
-              ) : null,
-            ]
-          )}
-        </Box>
-      )
-    }
-    const field = (name: string, value: string, color?: string) => (
-      <Box key={`field-${name}`} gap={1}>
-        {label(name)}
-        <Box flexGrow={1} flexShrink={1}>
-          <Text color={color} bold={Boolean(color)} wrap="truncate-end">
-            {value}
-          </Text>
-        </Box>
-      </Box>
-    )
-
-    const toggleMin = (id: string) => update($, minA, (m: Record<string, boolean>) => ({ ...m, [id]: !m[id] }))
-    // layout: the person's section order, saved across sessions; null is the default order
-    const order = fullOrder(savedOrder)
-    const visible: string[] = []
-    const moveSlot = (slot: string, dir: -1 | 1) => {
-      const at = visible.indexOf(slot)
-      const other = visible[at + dir]
-      if (at < 0 || !other) return
-      const next = [...order]
-      const i = next.indexOf(slot)
-      const j = next.indexOf(other)
-      next[i] = other
-      next[j] = slot
-      void update($, orderA, () => next)
-      void $.store.set('deck.order', next)
-    }
-    const resetLayout = () => {
-      void update($, orderA, () => null)
-      void $.store.set('deck.order', null)
-    }
-    // a section: a coloured frame, its title and note, a fold button, and the move buttons while arranging
-    const win = (icon: string, title: string, color: string, body: any, note?: string, slot?: string) => {
-      const isMin = Boolean(mins[title])
-      return (
-        <Box key={`win-${title}`} flexDirection="column" borderStyle="round" borderColor={color} borderDimColor={isMin} paddingX={1}>
-          <Box justifyContent="space-between" gap={1}>
-            {/* zero width that grows: the title takes only the room the buttons leave, and is cut short, never the buttons */}
-            <Box width={0} flexGrow={1} overflow="hidden">
-              <Text bold color={color} wrap="truncate-end">
-                {icon} {title}
-                {note ? <Text dimColor>{`  ${note}`}</Text> : null}
-              </Text>
-            </Box>
-            <Box flexShrink={0}>
-              {slot && isArranging ? <Button key={`up-${slot}`} label="▲" onPress={() => moveSlot(slot, -1)} /> : null}
-              {slot && isArranging ? <Button key={`dn-${slot}`} label="▼" onPress={() => moveSlot(slot, 1)} /> : null}
-              <Button key={`min-${title}`} label={isMin ? '▸' : '▾'} onPress={() => void toggleMin(title)} />
-            </Box>
+        <Box gap={1} alignItems="center">
+          <Box width={8} flexShrink={0}>
+            <Text dimColor>{name}</Text>
           </Box>
-          {isMin ? null : body}
-        </Box>
-      )
-    }
-
-    // ---------------- the facts every placement shows
-    const idleMin = lastTouch ? Math.max(0, Math.floor((now - lastTouch) / 60_000)) : 0
-    const ttlMin = opt('cacheTtlMin', 60)
-    // cache: an estimate from the clock (the server is never asked); it redraws with the pane's other refreshes
-    const isColdNow = Boolean(lastTouch) && idleMin >= ttlMin && (limits.ctxTokens ?? 0) >= opt('coldMinTokens', 50_000)
-    const warmLeft = warmUntil > now ? Math.round((warmUntil - now) / 60_000) : 0
-    const cacheColor = isColdNow ? 'red' : warmLeft ? 'green' : 'yellow'
-    const progress = L.boardProgress(tasks)
-    const pctText = `${Math.round(progress.ratio * 100)}%`
-    // the glance line: what would otherwise need three sections open
-    const chips: { text: string; color: string }[] = [
-      ...(limits.ctxWindow ? [{ text: `ctx ${limits.ctxPct.toFixed(0)}%`, color: L.barColor(limits.ctxPct) }] : []),
-      ...(limits.fiveHour ? [{ text: `5h ${limits.fiveHour.pct.toFixed(0)}%`, color: L.barColor(limits.fiveHour.pct) }] : []),
-      ...(limits.sevenDay ? [{ text: `week ${limits.sevenDay.pct.toFixed(0)}%`, color: L.barColor(limits.sevenDay.pct) }] : []),
-      ...(lastTouch ? [{ text: `cache ${isColdNow ? 'cold' : 'warm'}`, color: cacheColor }] : []),
-      ...(effort ? [{ text: `effort ${effort}`, color: 'cyan' }] : []),
-      ...(verify.state === 'pass' ? [{ text: 'verify ✔', color: 'green' }] : verify.state === 'fail' ? [{ text: 'verify ✖', color: 'red' }] : verify.state === 'running' ? [{ text: 'verify …', color: 'yellow' }] : []),
-      ...(limits.usd !== undefined ? [{ text: `$${limits.usd.toFixed(2)}`, color: 'white' }] : []),
-    ]
-    const glance = chips.length ? (
-      <Text wrap="wrap">
-        {chips.map((c, i) => (
-          <Text key={`chip-${i}`}>
-            {i ? <Text dimColor>{' · '}</Text> : null}
-            <Text color={c.color}>{c.text}</Text>
-          </Text>
-        ))}
-      </Text>
-    ) : null
-
-    // ---------------- board progress: one equal stretch per card, in the card's colour (equal growth from zero width)
-    const inkOf = (i: number, status: Task['status']) => (status === 'failed' ? L.FAILED_COLOR : status === 'todo' ? undefined : L.cardColor(i))
-    // the board row's fixed parts: frame and padding 4, percent and its gap 5. Every cell that fits is shared out among
-    // the cards, and a card's group grows by its cell count, so all cells are one width and none is left as a gap
-    const slices = L.boardSlices(tasks, L.cellCount(cols - 9, isTerminal)).filter(x => x.cells > 0)
-    const progressBar = (
-      <Box key="board-bar" gap={1}>
-        <Box width={0} flexGrow={1} overflow="hidden">
-          {slices.map(x => cellRow(`slice-${x.card}`, Array.from({ length: x.cells }, () => ({ color: inkOf(x.card, x.status), isDim: x.status === 'doing' })), x.cells))}
-        </Box>
-        <Box flexShrink={0}>
-          <Text bold color={L.gradientAt(progress.ratio)}>
-            {pctText}
-          </Text>
-        </Box>
-      </Box>
-    )
-    // ---------------- minimized: the small form shows what reads at a glance, and no buttons (clicks may not reach it)
-    if (props?.placement === 'widget') {
-      return (
-        <Box flexDirection="column" paddingX={1}>
-          <Text bold color="cyan" wrap="truncate-end">
-            ◆ DECK
-            <Text bold={false}>{`  ${live.headline}`}</Text>
-            {tasks.length ? <Text dimColor>{`  ${progress.done}/${progress.total} done`}</Text> : null}
-          </Text>
-          {tasks.length ? progressBar : null}
-          {live.mini}
-          {glance}
-        </Box>
-      )
-    }
-
-    // ---------------- header
-    const header = (
-      <Box key="header" flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1}>
-        <Box justifyContent="space-between" flexWrap="wrap" columnGap={1}>
-          <Text bold color="cyan" wrap="truncate-end">
-            ◆ COMMAND DECK
-            {VERSION ? <Text color="gray" bold={false}>{` v${VERSION}`}</Text> : null}
-          </Text>
-          <Box gap={1} flexShrink={0}>
-            <Button key="fresh" label="⇢ Fresh chat" onPress={() => void fresh($).then(t => $.ui.toast(t))} />
-            <Button key="arrange" label={isArranging ? '✔ Done' : '⠿ Arrange'} onPress={() => void update($, arrangeA, (isOn: boolean) => !isOn)} />
-            {isArranging ? <Button key="reset-layout" label="↺ Reset" onPress={resetLayout} /> : null}
+          <Box flexGrow={1} backgroundColor={isTerminal ? 'userMessageBackground' : 'promptBorder'} height={isTerminal ? 1 : 0.3}>
+            <Box width={`${width}%`} height={isTerminal ? 1 : 0.3} backgroundColor={pct >= 85 ? 'error' : pct >= 60 ? 'warning' : 'success'} />
           </Box>
-        </Box>
-        {glance}
-        {verify.state === 'ask' ? (
-          // the command comes from a project file, so it runs only after the person allows this exact text
-          <Box flexDirection="column">
-            <Text wrap="wrap">
-              Run <Text bold color="yellow">{verify.command}</Text> after code changes?
-            </Text>
-            <Box gap={1}>
-              <Button key="verify-yes" label="Allow" onPress={() => void answerVerify($, verify.command, true)} />
-              <Button key="verify-no" label="Never" onPress={() => void answerVerify($, verify.command, false)} />
-            </Box>
-          </Box>
-        ) : verify.state === 'fail' ? (
-          <Text color="red" wrap="truncate-end">
-            ✖ {verify.command}
-            {verify.note ? <Text dimColor>{`  ${verify.note}`}</Text> : null}
-          </Text>
-        ) : null}
-        {hint ? (
-          // the words only hint at a rule: nothing is kept until the person says so
-          <Box flexDirection="column">
-            <Text wrap="wrap">
-              {hint.rule ? 'Keep this rule for new chats? ' : 'Keep as a rule for new chats? '}
-              <Text bold color="yellow">{hint.rule ?? L.clip(hint.text, 160)}</Text>
-            </Text>
-            <Box gap={1}>
-              {hint.rule ? (
-                <Button key="rule-keep" label="Keep" onPress={() => void keepRule($, hint.rule ?? '')} />
-              ) : (
-                <Button key="rule-yes" label="Save as rule" onPress={() => void draftRule($, hint.text)} />
-              )}
-              <Button key="rule-no" label="No" onPress={() => void update($, hintA, () => null)} />
-            </Box>
-          </Box>
-        ) : null}
-      </Box>
-    )
-
-    // ---------------- usage
-    const fiveTail = limits.fiveHour ? `↻ ${L.resetsIn(limits.fiveHour.resetsAt, now)}` : ''
-    const weekTail = limits.sevenDay ? `↻ ${L.resetsIn(limits.sevenDay.resetsAt, now)}` : ''
-    const ctxTail = limits.ctxWindow ? `${L.compact(limits.ctxTokens ?? 0)}/${L.compact(limits.ctxWindow)}` : ''
-    const cacheText = !lastTouch
-      ? 'no turn yet'
-      : `${isColdNow ? 'cold' : 'warm'}, idle ${idleMin}m${warmLeft ? `, keep-warm ${warmLeft}m left` : ', keep-warm off'}`
-    // the context bar split by where the tokens come from (the engine's own /context breakdown), biggest first
-    // shown only when asked for (contextBreakdown): by default the Context row is one plain meter
-    const segs = opt('contextBreakdown', 0) > 0 ? L.ctxSegments(limits.parts ?? [], limits.ctxWindow).sort((x, y) => y.tokens - x.tokens) : []
-    const ctxBar = segs.length ? (
-      <Box key="meter-Context" gap={1}>
-        {label('Context', L.METER_COLORS.Context)}
-        {track('track-Context', segs)}
-        <Box width={4} flexShrink={0} justifyContent="flex-end">
-          <Text bold color={limits.ctxPct >= 60 ? L.barColor(limits.ctxPct) : undefined}>{`${limits.ctxPct.toFixed(0)}%`}</Text>
-        </Box>
-        {isNarrow ? null : (
           <Box flexShrink={0}>
-            <Text dimColor>{ctxTail}</Text>
+            <Text>{`${Math.round(pct)}%${tail ? ` · ${tail}` : ''}`}</Text>
           </Box>
-        )}
-      </Box>
-    ) : null
-    // one band per category, as many per line as fit; the colour is the band itself
-    const ctxLegend = segs.length
-      ? [
-          <Box key="ctx-bands" flexWrap="wrap" columnGap={1}>
-            {segs.map(x => (
-              <Text key={`lg-${x.name}`} backgroundColor={x.color} color={L.ctxInk(x.color)}>
-                {` ${x.name} ${L.compact(x.tokens)} `}
-              </Text>
-            ))}
-          </Box>,
-          ...((limits.servers ?? []).length
-            ? [
-                <Text key="ctx-mcp" dimColor wrap="wrap">
-                  {`MCP: ${(limits.servers ?? []).slice(0, 4).map(sv => `${sv.server} ${L.compact(sv.tokens)}`).join(' · ')}`}
-                </Text>,
-              ]
-            : []),
-        ]
-      : []
-    const usageWin = win(
-      '▤',
-      'USAGE',
-      'blue',
-      [
-        meter('5-hour', limits.fiveHour?.pct, fiveTail, true),
-        meter('Week', limits.sevenDay?.pct, weekTail, true),
-        ctxBar ?? meter('Context', limits.ctxWindow ? limits.ctxPct : undefined, ctxTail, true),
-        ...ctxLegend,
-        field('Cache', cacheText, cacheColor),
-        ...(opt('autoEffort', 1) > 0 ? [field('Effort', effort ? `${effort} for this request` : 'your own level', effort ? 'cyan' : undefined)] : []),
-        // turns and mean output tokens per level today: a cheap level that ran long was a wrong pick
-        ...(L.effortLine(effortStats) ? [field('Today', L.effortLine(effortStats))] : []),
-      ],
-      limits.usd !== undefined ? `session $${limits.usd.toFixed(2)}` : undefined,
-      'USAGE',
-    )
+        </Box>
+      )
+    }
+    const reset = (at?: string) => (at ? `resets ${L.resetsIn(at, now)}` : '')
 
-    // ---------------- models
-    const shown = L.shares(usage)
-    const modelsWin = win(
-      '◉',
-      'MODELS TODAY',
-      'magenta',
-      shown.every(s => s.tokens === 0) ? <Text dimColor>no turns counted yet</Text> : shown.map(s => meter(s.name, s.pct, L.compact(s.tokens))),
-      undefined,
-      'MODELS',
-    )
-
-    // ---------------- board: the live agents, then the to-do list as one slim row a card, each in its own colour
-    const mins2 = (t: Task) => (t.startedAt ? Math.max(0, Math.round(((t.endedAt ?? now) - t.startedAt) / 60_000)) : 0)
-    const isLater = (t: Task) => L.isWaiting(t, L.dayKey(now))
-    const todoRow = (t: Task) => {
-      const mark = t.status === 'done' ? '✓' : t.status === 'failed' ? '✗' : t.status === 'skipped' ? '–' : t.status === 'doing' ? '◐' : isLater(t) ? '◷' : '□'
-      const took = isLater(t) ? L.laterText(t) : t.status === 'todo' && t.until ? 'due' : t.status === 'doing' && mins2(t) > 0 ? `${mins2(t)}m` : t.status === 'done' && t.tokens > 0 ? L.compact(t.tokens) : ''
+    const checkBody = () => {
+      if (!isOn('verifyGate')) return <Text dimColor>Off in the plugin settings.</Text>
+      if (check.state === 'ask')
+        return (
+          <Box flexDirection="column">
+            <Text wrap="wrap">Run "{check.command}" after code changes?</Text>
+            <Box gap={1}>
+              <Button key="check-yes" label="Yes" onPress={() => void answerCheck($, check.command, true).catch(() => undefined)} />
+              <Button key="check-no" label="No" onPress={() => void answerCheck($, check.command, false).catch(() => undefined)} />
+            </Box>
+          </Box>
+        )
+      const look = {
+        idle: { text: check.command ? `Ready: ${check.command}` : 'Nothing checked yet. It runs after code changes.', color: undefined },
+        running: { text: `Running ${check.command}`, color: undefined },
+        pass: { text: `✓ ${check.command} passed`, color: 'success' },
+        fail: { text: `✗ ${check.command} failed`, color: 'error' },
+        unknown: { text: `? ${check.command}: no result`, color: 'warning' },
+      }[check.state]
       return (
-        <Box key={`todo-${t.id}`} columnGap={1}>
-          <Box flexShrink={0}>
-            <Text color={inkOf(tasks.indexOf(t), t.status)} dimColor={t.status === 'todo'} bold>
-              {mark}
+        <Box flexDirection="column">
+          <Text color={look.color} wrap="wrap">
+            {look.text}
+          </Text>
+          {check.note ? (
+            <Text dimColor wrap="wrap">
+              {check.note}
             </Text>
-          </Box>
-          <Box width={0} flexGrow={1} overflow="hidden">
-            <Text dimColor={t.status === 'done' || t.status === 'skipped' || isLater(t)} bold={t.status === 'doing'} wrap="truncate-end">
-              {t.title}
-            </Text>
-          </Box>
-          {took ? (
-            <Box flexShrink={0}>
-              <Text dimColor>{took}</Text>
+          ) : null}
+          {check.command && check.state !== 'running' ? (
+            <Box gap={1}>
+              {check.state === 'fail' ? <Button key="check-fix" label="Fix it" onPress={() => void sendFail($).catch(() => undefined)} /> : null}
+              <Button key="check-run" label="Run now" onPress={() => void runCheck($, { isUnityToo: isUnity, isByHand: true }).catch(() => undefined)} />
             </Box>
           ) : null}
         </Box>
       )
     }
-    // open work first, then what closed last; older closed rows are counted, not listed
-    const DONE_SHOWN = 4
-    const open = tasks.filter(t => t.status === 'doing' || t.status === 'todo').sort((x, y) => Number(y.status === 'doing') - Number(x.status === 'doing') || Number(isLater(x)) - Number(isLater(y)))
-    const closed = tasks.filter(t => t.status === 'done' || t.status === 'failed' || t.status === 'skipped')
-    const todoList = tasks.length ? (
-      <Box key="todos" flexDirection="column">
-        <Text bold wrap="truncate-end">
-          to-do <Text dimColor>{`· ${progress.done}/${progress.total} done`}</Text>
-        </Text>
-        {open.map(todoRow)}
-        {closed.length > DONE_SHOWN ? <Text dimColor>{`… ${closed.length - DONE_SHOWN} earlier`}</Text> : null}
-        {closed.slice(-DONE_SHOWN).map(todoRow)}
-      </Box>
-    ) : null
-    const boardWin =
-      live.agents || todoList
-        ? win('▦', 'BOARD', 'yellow', [live.agents?.body ?? null, todoList], [live.agents?.note, tasks.length ? `${progress.done}/${progress.total} done` : ''].filter(Boolean).join(' · '), 'BOARD')
-        : null
 
-    // ---------------- the live sections: the main loop, the permission gate, the reviewer, the turn and the session log
-    // the main chat's real progress is its to-do list: done out of total, one stretch per to-do in its colour
-    const mainWin = win('◈', 'MAIN', 'cyan', [live.main.body, tasks.length ? progressBar : null], [live.main.note, tasks.length ? `${progress.done}/${progress.total} done` : ''].filter(Boolean).join(' · '), 'MAIN')
-    const gateWin = live.gate ? win('▣', 'GATE', 'green', live.gate.body, live.gate.note, 'GATE') : null
-    const architectWin = live.architect ? win('◆', 'REVIEWER', 'magenta', live.architect.body, live.architect.note, 'ARCHITECT') : null
-    const turnWin = live.turn ? win('◐', 'TURN', 'cyan', live.turn.body, live.turn.note, 'TURN') : null
-    const logWin = win('≡', 'SESSION LOG', 'gray', live.log.body, live.log.note, 'LOG')
-
-    // ---------------- git: one fact per line
-    const dirty = git?.dirty ?? []
-    const gitNote = git ? `${git.branch}${dirty.length ? ` · ${dirty.length} changed` : ''}${git.ahead ? ` · ↑${git.ahead}` : ''}${git.behind ? ` · ↓${git.behind}` : ''}` : undefined
-    const gitWin = win(
-      '⎇',
-      'GIT',
-      'green',
-      git ? (
-        <Box flexDirection="column">
-          {field('Branch', git.branch, 'magenta')}
-          {field('Upstream', git.upstream || 'none', git.upstream ? 'green' : 'red')}
-          {field('Sync', git.upstream ? (git.ahead || git.behind ? `↑${git.ahead}  ↓${git.behind}` : 'in sync') : '—', git.ahead || git.behind ? 'yellow' : 'green')}
-          {field('Changes', dirty.length ? `${dirty.length} file${dirty.length === 1 ? '' : 's'}` : 'clean', dirty.length ? 'yellow' : 'green')}
-          {dirty.slice(0, 6).map(f => (
-            <Text dimColor wrap="truncate-end">
-              {'  '}
-              {f}
+    const laterRow = (item: LaterItem) => (
+      <Box key={`later-${item.title}`} justifyContent="space-between" gap={1}>
+        <Box flexGrow={1} flexShrink={1} flexDirection="column">
+          <Text wrap="wrap">{item.title}</Text>
+          {item.date || item.waitsFor ? (
+            <Text color={L.isDue(item, today) ? 'warning' : undefined} dimColor={!L.isDue(item, today)}>
+              {L.isDue(item, today) ? `due ${item.date}` : (item.date ?? item.waitsFor)}
             </Text>
-          ))}
-          {dirty.length > 6 ? <Text dimColor>{`  … ${dirty.length - 6} more`}</Text> : null}
-          <Text dimColor>Branches</Text>
-          {git.branches.slice(0, 8).map(b => (
-            <Text wrap="truncate-end">
-              <Text color={b.name === git.branch ? 'magenta' : undefined} bold={b.name === git.branch}>
-                {b.name === git.branch ? '● ' : '  '}
-                {b.name}
-              </Text>
-              <Text dimColor>{b.upstream ? ` → ${b.upstream}` : ' (local only)'}</Text>
-              {b.track ? <Text color="yellow">{` ${b.track}`}</Text> : null}
-            </Text>
-          ))}
+          ) : null}
         </Box>
-      ) : (
-        <Text dimColor>not a git repository</Text>
-      ),
-      // the note keeps the facts in view while the section is folded
-      gitNote,
-      'GIT',
-    )
-
-    // ---------------- savings: every tool has a row and a plain state, so a tool that is off is never just missing
-    const inPrice = opt('inputDollarsPerMTok', 3)
-    const outPrice = opt('outputDollarsPerMTok', 15)
-    const askInstall = (tools: L.ToolName[]) => void $.prompt.submit({ text: L.installPrompt(tools) })
-    const DOT: Record<L.ToolState, { mark: string; color: string }> = { active: { mark: '●', color: 'green' }, inactive: { mark: '◐', color: 'yellow' }, missing: { mark: '○', color: 'gray' } }
-    const saveRow = (name: string, tokens: number, price: number, state: L.ToolState = 'active', tool?: L.ToolName) => (
-      <Box key={`save-${name}`} gap={1}>
-        <Box flexShrink={0}>
-          <Text color={DOT[state].color}>{DOT[state].mark}</Text>
+        <Box flexShrink={0} gap={1}>
+          <Button key={`later-start-${item.title}`} label="Start" onPress={() => void $.prompt.fill({ text: item.title, mode: 'replace' }).catch(() => undefined)} />
+          <Button key={`later-done-${item.title}`} label="Done" onPress={() => void laterAction($, { action: 'done', title: item.title }).catch(() => undefined)} />
         </Box>
-        {label(name, state === 'active' ? 'white' : undefined)}
-        {state === 'missing' ? (
-          tool && L.TOOL_INFO[tool] ? (
-            <Button key={`install-${tool}`} label="Install" onPress={() => askInstall([tool])} />
-          ) : (
-            <Text dimColor>not installed</Text>
-          )
-        ) : state === 'inactive' ? (
-          <Text color="yellow">installed, not running</Text>
-        ) : tokens > 0 ? (
-          <Text wrap="truncate-end">
-            <Text color="green" bold>
-              {L.compact(tokens)}
-            </Text>
-            <Text dimColor>{`  ≈ $${((tokens * price) / 1_000_000).toFixed(2)}`}</Text>
-          </Text>
-        ) : (
-          <Text dimColor>on</Text>
-        )}
       </Box>
     )
-    const graftState = L.toolState('graft', limits.servers, limits.skillTokens, savings.graft, limits.skills)
-    const graphifyState = L.toolState('graphify', limits.servers, undefined, savings.graphify, limits.skills)
-    const tokenEconState = L.toolState('tokeneconomizer', limits.servers, undefined, 0, limits.skills)
-    const optimizerState = L.toolState('optimizer', limits.servers, limits.skillTokens, savings.optimizer, limits.skills)
-    const ponytailState = L.toolState('ponytail', undefined, undefined, savings.ponytail, limits.skills)
-    const missing = (
-      [['graft', hasGraft ? 'active' : graftState], ['rtk', rtk?.state ?? 'active'], ['optimizer', optimizerState], ['ponytail', ponytailState], ['graphify', graphifyState], ['tokeneconomizer', tokenEconState]] as [L.ToolName, L.ToolState][]
-    )
-      .filter(([, st]) => st === 'missing')
-      .map(([t]) => t)
-    const rtkSaved = rtk?.saved ?? 0
-    const deckSaved = L.deckSaved(savings)
-    const savedDollars = L.dollars(savings, inPrice, outPrice) + (rtkSaved * inPrice) / 1_000_000
-    const savingsWin = win(
-      '✚',
-      'SAVED TODAY',
-      'yellow',
-      [
-        saveRow('Deck', deckSaved, inPrice),
-        deckSaved > 0 ? (
-          <Text key="deck-parts" dimColor wrap="wrap">
-            {`  routing ${L.compact(savings.routing)} · fresh chat ${L.compact(savings.fresh)} · keep-warm ${L.compact(savings.keepwarm)} · smart tools ${L.compact(savings.tools)}`}
-          </Text>
-        ) : null,
-        // caveman is the deck's own text now: on whenever its option is on, with no skill to install or load
-        saveRow('Caveman', savings.caveman, outPrice, opt('caveman', 1) > 0 ? 'active' : 'inactive'),
-        saveRow('Graft', savings.graft, inPrice, hasGraft ? 'active' : graftState, 'graft'),
-        saveRow('RTK', rtkSaved, inPrice, rtk?.state ?? 'missing', 'rtk'),
-        saveRow('Optimizer', savings.optimizer, inPrice, optimizerState, 'optimizer'),
-        saveRow('Ponytail', savings.ponytail, outPrice, ponytailState, 'ponytail'),
-        saveRow('Graphify', savings.graphify, inPrice, graphifyState, 'graphify'),
-        saveRow('TokenEcon.', 0, inPrice, tokenEconState, 'tokeneconomizer'),
-        missing.length > 1 ? <Button key="install-all" label={`Install all (${missing.length})`} onPress={() => askInstall(missing)} /> : null,
-        <Box key="total" gap={1} borderStyle="single" borderColor="gray" paddingX={1}>
-          <Text bold>Total</Text>
-          <Text color="magenta" bold>
-            {L.compact(L.totalSaved(savings, rtkSaved))}
-          </Text>
-          <Text dimColor wrap="truncate-end">{`tokens  ≈ $${savedDollars.toFixed(2)} est.`}</Text>
-        </Box>,
-      ],
-      `≈ $${savedDollars.toFixed(2)} est.`,
-      'SAVED',
-    )
 
-    // ---------------- dead weight: what this chat started without, and what sits idle; a press changes the next chat
-    const { book } = weight
-    const isAuto = isAutoPrune(book)
-    const costOf = (k: string) => book.cost[k] ?? { name: k.replace(/^(skill|mcp):/, ''), tokens: 0 }
-    const removed = weight.pruned
-    const idle = L.idleKeys(book, now, weightDays()).filter(k => !removed.includes(k))
-    const sumOf = (keys: string[]) => keys.reduce((sum, k) => sum + costOf(k).tokens, 0)
-    const daysLeft = Math.max(0, Math.ceil(weightDays() - (now - book.since) / 86_400_000))
-    const setChoice = (k: string, list: 'off' | 'keep') =>
-      void editBook($, b => ({ ...b, off: [...b.off.filter(x => x !== k), ...(list === 'off' ? [k] : [])], keep: [...b.keep.filter(x => x !== k), ...(list === 'keep' ? [k] : [])] })).catch(() => undefined)
-    const weightRow = (k: string, isRemoved: boolean) => {
-      const c = costOf(k)
-      // a press is for the next chat; until then the row says what will happen instead of offering it again
-      const isChanged = isRemoved ? book.keep.includes(k) : book.off.includes(k)
-      return (
-        <Box key={`weight-${k}`} gap={1}>
-          <Box width={0} flexGrow={1} overflow="hidden">
-            <Text wrap="truncate-end" dimColor={isRemoved}>
-              {c.name} <Text dimColor>{k.startsWith('mcp:') ? 'mcp' : 'skill'}</Text>
-            </Text>
-          </Box>
-          <Box flexShrink={0} gap={1}>
-            <Text bold>{L.compact(c.tokens)}</Text>
-            {isChanged ? (
-              <Text dimColor>{isRemoved ? 'back next chat' : 'out next chat'}</Text>
-            ) : isRemoved ? (
-              <Button key={`weight-keep-${k}`} label="Put back" onPress={() => setChoice(k, 'keep')} />
-            ) : (
-              <Button key={`weight-off-${k}`} label="Remove" onPress={() => setChoice(k, 'off')} />
-            )}
-          </Box>
-        </Box>
-      )
-    }
-    const weightWin =
-      removed.length || idle.length
-        ? win(
-            '⚖',
-            'DEAD WEIGHT',
-            'red',
-            <Box flexDirection="column">
-              <Box gap={1} flexWrap="wrap">
-                <Button key="weight-auto" label={isAuto ? 'Auto-remove: on' : 'Auto-remove: off'} onPress={() => void editBook($, b => ({ ...b, auto: !isAutoPrune(b) })).catch(() => undefined)} />
-              </Box>
-              {removed.length ? <Text bold>{`▍Left out of this chat  ${L.compact(sumOf(removed))} tokens`}</Text> : null}
-              {removed.slice(0, 8).map(k => weightRow(k, true))}
-              {removed.length > 8 ? <Text dimColor>{`  … ${removed.length - 8} more`}</Text> : null}
-              {idle.length ? <Text bold>{`▍Idle, still listed  ${L.compact(sumOf(idle))} tokens`}</Text> : null}
-              {idle.slice(0, 8).map(k => weightRow(k, false))}
-              {idle.length > 8 ? <Text dimColor>{`  … ${idle.length - 8} more`}</Text> : null}
-              <Text dimColor wrap="wrap">
-                {!isAuto
-                  ? 'Auto-remove is off: only what you remove by hand is left out.'
-                  : daysLeft > 0
-                    ? `Watching this project: idle items are left out by themselves in ${daysLeft} d. Remove takes one out from the next chat.`
-                    : `Not called here in ${weightDays()} days: left out when a chat starts. A call, or naming it in the first message, brings it back.`}
-                {' Nothing is uninstalled; a skill still runs when you type it.'}
-              </Text>
-            </Box>,
-            // short on purpose: the title line is cut before it can reach the fold button
-            removed.length ? `−${L.compact(sumOf(removed))}` : `${L.compact(sumOf(idle))} idle`,
-            'WEIGHT',
-          )
-        : null
-
-    // ---------------- history: everything finished, newest first, kept across /clear
-    const stamp = (at: number) => new Date(at).toISOString().slice(5, 16).replace('T', ' ')
-    const histWin = hist && hist.length
-      ? win(
-          '⌛',
-          'HISTORY',
-          'green',
+    return (
+      <Box flexDirection="column" gap={1}>
+        {section('Check', checkBody())}
+        {later.length
+          ? section(
+              'Later',
+              <Box flexDirection="column">
+                {later.slice(0, 8).map(laterRow)}
+                {later.length > 8 ? <Text dimColor>{`${later.length - 8} more in .claude/deck/later.md`}</Text> : null}
+              </Box>,
+            )
+          : null}
+        {section(
+          'This chat',
           <Box flexDirection="column">
-            {[...hist].reverse().slice(0, 15).map((it, i) => (
-              <Text key={`h-${i}-${it.at}`} wrap="wrap">
-                <Text dimColor>{stamp(it.at)} </Text>
-                <Text color={it.status === 'failed' ? 'red' : it.status === 'skipped' ? 'gray' : 'green'} bold>
-                  {it.status === 'failed' ? '✖' : it.status === 'skipped' ? '–' : it.status === 'handoff' ? '⇢' : '✔'}{' '}
-                </Text>
-                <Text color={L.TIER_COLOR[it.tier]} bold>
-                  [{L.TIER_LABEL[it.tier]}]{' '}
-                </Text>
-                <Text>{it.title}</Text>
-              </Text>
-            ))}
-            <Box>
-              <Button key="hist-folder" label="📂 Open history folder" onPress={() => void openHistoryFolder($)} />
-            </Box>
+            {limits.ctxWindow ? meter('Context', limits.ctxPct, '') : null}
+            {limits.fiveHour ? meter('5 hours', limits.fiveHour.pct, reset(limits.fiveHour.resetsAt)) : null}
+            {limits.sevenDay ? meter('Week', limits.sevenDay.pct, reset(limits.sevenDay.resetsAt)) : null}
+            {git ? <Text wrap="wrap">{L.gitText(git)}</Text> : null}
+            <Button key="fresh" label="Fresh chat" onPress={() => void fresh($)} />
           </Box>,
-          hist.length > 15 ? `15 of ${hist.length}` : `${hist.length}`,
-          'HISTORY',
-        )
-      : null
-
-    // ---------------- tip: one wrapped line of coloured words; the layout breaks it where the pane ends
-    const tipText = L.TIPS[tip % L.TIPS.length] ?? ''
-    const tipWin = win(
-      '✦',
-      'TIPS',
-      'yellow',
-      <Box flexDirection="column">
-        <Text wrap="wrap">
-          {tipText.split(/\s+/).map((w, i) => (
-            <Text key={`tip-${i}`} italic color={L.TIP_COLORS[(i + tip) % L.TIP_COLORS.length]}>
-              {w}{' '}
-            </Text>
-          ))}
-        </Text>
-        <Box gap={1} flexWrap="wrap">
-          <Button key="tip-next" label="Next tip" onPress={() => update($, tipA, (n: number) => n + 1)} />
-          <Button key="tip-learn" label="Learn more →" onPress={() => void learnMore($, tipText)} />
-        </Box>
-      </Box>,
-      undefined,
-      'TIPS',
-    )
-
-    // visible must be filled before the buttons are pressed, not before they are built: handlers read it later
-    const parts: Record<string, any> = {
-      MAIN: mainWin,
-      BOARD: boardWin,
-      GATE: gateWin,
-      ARCHITECT: architectWin,
-      TURN: turnWin,
-      LOG: logWin,
-      USAGE: usageWin,
-      MODELS: modelsWin,
-      SAVED: savingsWin,
-      GIT: gitWin,
-      TIPS: tipWin,
-      HISTORY: histWin,
-      WEIGHT: weightWin,
-    }
-    for (const id of order) if (parts[id]) visible.push(id)
-
-    return (
-      <Box flexDirection="column">
-        {header}
-        {/* a connector above a live section that follows another: packets run along it while that flow is live */}
-        {visible.flatMap((id, i) => [LINKED.has(id) && i > 0 && (LINKED.has(visible[i - 1]!) || visible[i - 1] === 'MAIN') ? live.link(id) : null, parts[id]])}
-      </Box>
-    )
-  })
-
-  on('ui.render', { component: 'Pane', requestId: LEARN }, async ($, e) => {
-    const { Box, Text, Button, Markdown } = $.ui.resolve(e)
-    const l = await read($, learnA)
-    if (!l) return <Text dimColor>Press Learn more on a tip in the Command Deck.</Text>
-    return (
-      <Box flexDirection="column">
-        <Box flexDirection="column" borderStyle="round" borderColor="yellow" paddingX={1}>
-          <Text bold color="yellow" wrap="wrap">
-            ✦ {l.tip}
-          </Text>
-          <Box gap={1}>
-            <Button key="learn-save" label={l.isSaved ? '✔ Saved' : 'Save to file'} onPress={() => saveLearn($)} />
-            <Button key="learn-close" label="Close" onPress={() => $.ui.close({ id: LEARN })} />
-          </Box>
-          <Text dimColor>Not part of the chat; kept only for this session unless you save it.</Text>
-        </Box>
-        {l.isLoading ? <Text color="cyan">Writing the explanation…</Text> : <Markdown key="learn-body" text={l.text} />}
+        )}
       </Box>
     )
   })

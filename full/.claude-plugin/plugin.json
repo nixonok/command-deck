@@ -1,0 +1,14 @@
+{
+  "name": "command-deck-full",
+  "version": "1.0.0",
+  "description": "Command Deck and Ponytail in one install. It holds nothing itself: it only brings the two plugins.",
+  "author": {
+    "name": "mohaimin"
+  },
+  "homepage": "https://github.com/nixonok/command-deck",
+  "license": "MIT",
+  "dependencies": [
+    "command-deck",
+    "ponytail"
+  ]
+}

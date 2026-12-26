@@ -1,206 +1,26 @@
 {
   "name": "command-deck",
-  "version": "1.10.2",
+  "version": "2.0.0",
   "icon": "./.claude-plugin/icon.png",
-  "description": "A live view of the main model, its subagents, every permission check and the session log, with effort routing, a verify gate, a Unity compile gate, to-dos, usage and git panels, caveman mode, handoff and project memory.",
+  "description": "Makes done mean done: runs your project's own check after Claude changes code and sends back only failures. Also blocks commands you name, keeps dated reminders across chats, and guards Unity projects.",
   "types": "./types/index.d.ts",
   "userConfig": {
-    "reducedMotion": {
-      "type": "number",
-      "title": "Reduced motion: keep the connectors still (1 on, 0 off)",
-      "description": "Terminals have no reduced-motion setting, so turn this on to stop the packets that travel along the connectors while work flows. The lines still show, at rest.",
-      "default": 0
-    },
     "autoStart": {
       "type": "number",
-      "title": "Auto-start the deck in every new chat (1 on, 0 off)",
-      "description": "When on, each new chat opens the Command Deck pane. When off, open it yourself with /command-deck.",
+      "title": "Open the pane in every new chat (1 on, 0 off)",
+      "description": "When off, open it yourself with /command-deck.",
       "default": 1
-    },
-    "caveman": {
-      "type": "number",
-      "title": "Caveman replies (1 on, 0 off)",
-      "description": "Short blunt replies in every chat. The rules are part of the deck, so no skill has to be installed or loaded.",
-      "default": 1
-    },
-    "autoEffort": {
-      "type": "number",
-      "title": "Effort routing (0 off, 1 lower only, 2 lower and raise)",
-      "description": "One cheap Haiku call says how hard each request needs the model to think and the deck sends that level with the turn. 1 never goes above your own /effort level; 2 may. Say 'effort: high' in a message to pick the level yourself.",
-      "default": 1
-    },
-    "saveModePct": {
-      "type": "number",
-      "title": "Save mode at usage limit %",
-      "description": "When the 5-hour or weekly limit passes this percent, effort routing sends nothing above medium. 0 turns it off.",
-      "default": 80
-    },
-    "contextBreakdown": {
-      "type": "number",
-      "title": "Context breakdown in Usage (1 on, 0 off)",
-      "description": "Split the Context bar by what fills it (system prompt, tools, messages) and list each part under it. Off shows one plain bar.",
-      "default": 0
     },
     "verifyGate": {
       "type": "number",
-      "title": "Verify gate (1 on, 0 off)",
-      "description": "After a turn that changes files, run the project's check (.claude/deck/verify.txt, once you allowed it) in the background; a failure goes back to the model. In a Unity project, C# edits are also checked against the editor's compile errors.",
-      "default": 1
-    },
-    "autoContinue": {
-      "type": "number",
-      "title": "Carry on by itself while cards are open (1 on, 0 off)",
-      "description": "When a turn ends with cards that can be worked on now, no background job running and nothing in the answer waiting on you, the deck sends the next step itself and keeps each answer in .claude/deck/run-<time>.md. A run that closed two cards or more ends with one final report. It stops for a question, a blocker, anything that goes live or cannot be undone, a step that closed no card, save mode, and after autoContinueMax steps.",
-      "default": 1
-    },
-    "autoContinueMax": {
-      "type": "number",
-      "title": "Most automatic steps per typed message",
-      "description": "The deck sends at most this many steps by itself for one message you typed. Typing a message starts the count over.",
-      "default": 8
-    },
-    "learnRules": {
-      "type": "number",
-      "title": "Offer to keep corrections as rules (1 on, 0 off)",
-      "description": "When a typed message reads like a correction, the pane offers Save as rule. Nothing is kept unless you press it; saved rules go to .claude/deck/conventions.md and ride in every new chat.",
-      "default": 1
-    },
-    "deadWeightPrune": {
-      "type": "number",
-      "title": "Dead weight: leave idle skills and servers out of new chats (1 on, 0 off)",
-      "description": "A skill or MCP server nothing called in this project for the set days is left out when a chat starts: the skill's line leaves the listing, the server's tools go behind search. Nothing is uninstalled, a call brings it back, and the Dead weight section shows and undoes each one.",
-      "default": 1
-    },
-    "deadWeightDays": {
-      "type": "number",
-      "title": "Dead weight: days without a call",
-      "description": "A skill or MCP server listed in every chat but not called in this project for this many days counts as dead weight. Nothing is left out before the project was watched this long.",
-      "default": 7
-    },
-    "briefReports": {
-      "type": "number",
-      "title": "Tight subagent reports (1 on, 0 off)",
-      "description": "Every subagent is asked for a short final report: findings with file:line, no account of its steps.",
+      "title": "Proof check (1 on, 0 off)",
+      "description": "After a turn that changes code, run the project's check once you allowed it. A failure goes back to Claude; a pass costs nothing. In a Unity project C# edits are also checked against the editor's compile errors.",
       "default": 1
     },
     "unityPlayGuard": {
       "type": "number",
       "title": "Unity: no C# edit in Play mode (1 on, 0 off)",
       "description": "Before a C# edit in a Unity project, ask the editor (Unity MCP) whether it is playing and refuse the edit while it is.",
-      "default": 1
-    },
-    "autoCompactPct": {
-      "type": "number",
-      "title": "Auto-compact at context % (only when auto handoff is off)",
-      "description": "Compact instead of handing off. Used only if the handoff percent is 0. 0 turns it off.",
-      "default": 0
-    },
-    "autoFresh": {
-      "type": "number",
-      "title": "Move to a new chat on a new topic (1 on, 0 off)",
-      "description": "When a long chat gets a message that starts a new topic, write a handoff, clear the chat and send the message there. 0 only suggests it.",
-      "default": 1
-    },
-    "handoffTurns": {
-      "type": "number",
-      "title": "Suggest a handoff after N prompts",
-      "description": "After this many prompts, a prompt that starts a new feature gets a handoff suggestion. 0 turns it off.",
-      "default": 12
-    },
-    "cavemanRatio": {
-      "type": "number",
-      "title": "Caveman output saving (0 to 0.9)",
-      "description": "Share of output tokens Caveman mode is assumed to spare. Used only for the saved estimate.",
-      "default": 0.35
-    },
-    "ponytailRatio": {
-      "type": "number",
-      "title": "Ponytail output saving (0 to 0.9)",
-      "description": "Share of output tokens Ponytail is assumed to spare (its benchmark: 45 percent fewer). Used only for the saved estimate; 0 turns the row's figure off.",
-      "default": 0.45
-    },
-    "graphifyTokensPerCall": {
-      "type": "number",
-      "title": "Graphify saving per query",
-      "description": "Estimated tokens spared by each graphify query, path or explain call (it does not report its own).",
-      "default": 1200
-    },
-    "optimizerTokensPerCall": {
-      "type": "number",
-      "title": "Context optimizer saving per call",
-      "description": "Estimated tokens spared by each token-optimizer smart_* call (it does not report its own).",
-      "default": 1200
-    },
-    "inputDollarsPerMTok": {
-      "type": "number",
-      "title": "Input price, dollars per million tokens",
-      "description": "Used to turn saved input tokens into dollars.",
-      "default": 3
-    },
-    "outputDollarsPerMTok": {
-      "type": "number",
-      "title": "Output price, dollars per million tokens",
-      "description": "Used to turn saved output tokens into dollars.",
-      "default": 15
-    },
-    "autoFreshPct": {
-      "type": "number",
-      "title": "Handoff and clear at context %",
-      "description": "When the context window passes this percent, your next typed message writes a handoff, clears the chat and goes to the fresh chat. Never mid-turn. 0 turns it off.",
-      "default": 50
-    },
-    "coldGuard": {
-      "type": "number",
-      "title": "Cold-cache guard (0 off, 1 warn, 2 refuse)",
-      "description": "When the prompt cache has probably gone cold on a big context, show the rewrite cost. 2 also drops the first send once so you can choose.",
-      "default": 1
-    },
-    "cacheTtlMin": {
-      "type": "number",
-      "title": "Prompt cache lifetime, minutes",
-      "description": "60 for a subscription's one-hour cache. Use 5 for API-key billing unless promptCacheTtl is 1h.",
-      "default": 60
-    },
-    "coldMinTokens": {
-      "type": "number",
-      "title": "Minimum context for the guard and keep-warm",
-      "description": "Below this many tokens a cold rewrite is cheap, so nothing is done.",
-      "default": 50000
-    },
-    "autoKeepWarm": {
-      "type": "number",
-      "title": "Keep the cache warm automatically (1 on, 0 off)",
-      "description": "Turn keep-warm on once the context is big, and after a cold cache is detected.",
-      "default": 1
-    },
-    "warmPingMin": {
-      "type": "number",
-      "title": "Keep-warm ping after idle minutes",
-      "description": "One tool-less fork after this many idle minutes. Must be under the cache lifetime.",
-      "default": 50
-    },
-    "warmHours": {
-      "type": "number",
-      "title": "Keep-warm window, hours",
-      "description": "How long keep-warm stays on before it stops by itself.",
-      "default": 6
-    },
-    "smartTools": {
-      "type": "number",
-      "title": "Smart MCP deferral (1 on, 0 off)",
-      "description": "On a chat's first prompt, move MCP servers the work does not need behind tool search (still reachable on demand). /deck tools off undoes it.",
-      "default": 1
-    },
-    "routingSaveRatio": {
-      "type": "number",
-      "title": "Routing saving ratio",
-      "description": "Share of a Haiku task's tokens counted as saved against running it on Sonnet (price gap). The subagent's setup tokens are then taken off.",
-      "default": 0.67
-    },
-    "judgeBoard": {
-      "type": "number",
-      "title": "Close settled board cards after each answer (1 on, 0 off)",
-      "description": "When an answer leaves cards in Todo without Done/Skip lines, a small Haiku call reads it and closes the cards it says are done or dropped.",
       "default": 1
     }
   },
@@ -212,11 +32,10 @@
   "license": "MIT",
   "keywords": [
     "command-deck",
-    "live-dashboard",
-    "subagents",
-    "model-routing",
-    "to-do",
-    "caveman",
-    "clean-code"
+    "verify",
+    "tests",
+    "guardrails",
+    "reminders",
+    "unity"
   ]
 }

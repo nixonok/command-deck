@@ -15,13 +15,13 @@ git add -A && git commit -m "Release 1.0.1" && git tag v1.0.1 && git push && git
 
 ## 1. Your own marketplace (works today, nothing to approve)
 
-This repo is already a marketplace: `.claude-plugin/marketplace.json` lists the plugin from `./`.
+This repo is already a marketplace: `.claude-plugin/marketplace.json` lists the plugin from `./`, the bundle from `./full`, and Ponytail from its own repository. Bump `full/.claude-plugin/plugin.json` only when the bundle's list changes.
 
 Share this with anyone:
 
 ```
 /plugin marketplace add nixonok/command-deck
-/plugin install command-deck@command-deck-market
+/plugin install command-deck-full@command-deck-market
 ```
 
 Users update with `/plugin marketplace update command-deck-market` and `/plugin update command-deck@command-deck-market`, or turn on auto-update in `/plugin` → Marketplaces.
